@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 from reconx.candidate import compile_candidate, extract_c_source
 from reconx.diff import Counterexample, select_new
 from reconx.observe import Observation, run_observed
@@ -41,11 +43,14 @@ def test_observation_diff_fields():
 
 def test_timeout_and_output_limit_flags(tmp_path):
     lim = ProcessLimits(timeout_s=0.3, mem_mb=128, out_cap_bytes=64)
-    obs = run_observed(["sleep", "3"], b"", timeout_s=lim.timeout_s,
-                       mem_mb=lim.mem_mb, out_cap_bytes=lim.out_cap_bytes)
+    obs = run_observed([sys.executable, "-c", "import time; time.sleep(3)"], b"",
+                       timeout_s=lim.timeout_s, mem_mb=lim.mem_mb,
+                       out_cap_bytes=lim.out_cap_bytes)
     assert obs.timed_out and obs.exit_code == 124 and obs.stdout == b""
-    big = run_observed(["/bin/echo", "A" * 500], b"", timeout_s=5,
-                       mem_mb=128, out_cap_bytes=64)
+    big = run_observed(
+        [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'A' * 500 + b'\\n')"],
+        b"", timeout_s=5, mem_mb=128, out_cap_bytes=64,
+    )
     assert big.output_limit and len(big.stdout) <= 64
 
 

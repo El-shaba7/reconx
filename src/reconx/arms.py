@@ -1006,6 +1006,8 @@ def _build_candidate(ctx: RunContext, source: str | None, rnd: int,
             return None, compile_error or "no source extracted from model reply"
         cand = compile_candidate(source, ctx.candidates_dir / f"round{rnd}",
                                  cc=ctx.cc)
+        if cand.infra_error:
+            raise RuntimeError(cand.compile_stderr)
         ctx.compile_attempts += 1
         if cand.ok:
             return cand, None
