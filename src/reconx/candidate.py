@@ -21,6 +21,7 @@ from .observe import (
 )
 
 _FENCE_RE = re.compile(r"```(?:c|C|cpp)?\s*\n(.*?)```", re.DOTALL)
+_IS_WIN32 = sys.platform == "win32"
 
 
 def extract_c_source(text: str) -> str | None:
@@ -85,7 +86,7 @@ def compile_candidate(source: str, workdir: Path, name: str = "cand",
         )
 
     shim_args: list[str] = []
-    if sys.platform == "win32":
+    if _IS_WIN32:
         try:
             shim_args = [str(ensure_win32_binmode_obj(cc, timeout=timeout))]
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:

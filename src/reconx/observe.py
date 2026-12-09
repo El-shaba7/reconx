@@ -60,6 +60,8 @@ else:
     _CREATE_NEW_PROCESS_GROUP = 0x00000200
     _CREATE_UNICODE_ENVIRONMENT = 0x00000400
     _CREATE_NO_WINDOW = 0x08000000
+    _EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+    _PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
     _WAIT_OBJECT_0 = 0x00000000
     _WAIT_TIMEOUT = 0x00000102
     _INVALID_DWORD = 0xFFFFFFFF
@@ -96,6 +98,12 @@ else:
             ("hStdInput", wintypes.HANDLE),
             ("hStdOutput", wintypes.HANDLE),
             ("hStdError", wintypes.HANDLE),
+        ]
+
+    class _STARTUPINFOEXW(ctypes.Structure):
+        _fields_ = [
+            ("StartupInfo", _STARTUPINFOW),
+            ("lpAttributeList", ctypes.c_void_p),
         ]
 
     class _PROCESS_INFORMATION(ctypes.Structure):
@@ -157,6 +165,26 @@ else:
         wintypes.DWORD,
     ]
     _kernel32.SetHandleInformation.restype = wintypes.BOOL
+    _kernel32.InitializeProcThreadAttributeList.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    _kernel32.InitializeProcThreadAttributeList.restype = wintypes.BOOL
+    _kernel32.UpdateProcThreadAttribute.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    _kernel32.UpdateProcThreadAttribute.restype = wintypes.BOOL
+    _kernel32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+    _kernel32.DeleteProcThreadAttributeList.restype = None
+
     _kernel32.CreateProcessW.argtypes = [
         wintypes.LPCWSTR,
         wintypes.LPWSTR,
@@ -166,7 +194,7 @@ else:
         wintypes.DWORD,
         ctypes.c_void_p,
         wintypes.LPCWSTR,
-        ctypes.POINTER(_STARTUPINFOW),
+        ctypes.c_void_p,
         ctypes.POINTER(_PROCESS_INFORMATION),
     ]
     _kernel32.CreateProcessW.restype = wintypes.BOOL
@@ -400,7 +428,10 @@ if _IS_WIN32:
         cwd_str = os.fspath(cwd) if cwd is not None else None
 
         creation_flags = (
-            _CREATE_SUSPENDED | _CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW
+            _CREATE_SUSPENDED
+            | _CREATE_NEW_PROCESS_GROUP
+            | _CREATE_NO_WINDOW
+            | _EXTENDED_STARTUPINFO_PRESENT
         )
         env_buf = None
         if env is not None:
@@ -415,9 +446,12 @@ if _IS_WIN32:
         stdin_r = stdin_w = stdout_r = stdout_w = stderr_r = stderr_w = None
         h_proc = h_thread = h_job = None
         stdin_stream = stdout_stream = stderr_stream = None
+        attr_buf = None
+        attr_initialized = False
 
         # Phase 1: Spawn child in CREATE_SUSPENDED state under _WIN32_SPAWN_LOCK so
-        # inheritable pipe handles and temporary SetErrorMode state cannot race or leak.
+        # inheritable pipe handles (restricted via PROC_THREAD_ATTRIBUTE_HANDLE_LIST)
+        # and temporary SetErrorMode state cannot race or leak.
         try:
             with _WIN32_SPAWN_LOCK:
                 stdin_r, stdin_w = _make_inheritable_pipe()
@@ -427,12 +461,41 @@ if _IS_WIN32:
                 stderr_r, stderr_w = _make_inheritable_pipe()
                 _disable_handle_inherit(stderr_r)
 
-                si = _STARTUPINFOW()
-                si.cb = ctypes.sizeof(si)
-                si.dwFlags = _STARTF_USESTDHANDLES
-                si.hStdInput = wintypes.HANDLE(stdin_r)
-                si.hStdOutput = wintypes.HANDLE(stdout_w)
-                si.hStdError = wintypes.HANDLE(stderr_w)
+                child_handles = list(dict.fromkeys([stdin_r, stdout_w, stderr_w]))
+                handle_array = (wintypes.HANDLE * len(child_handles))(
+                    *(wintypes.HANDLE(h) for h in child_handles)
+                )
+
+                attr_size = ctypes.c_size_t(0)
+                _kernel32.InitializeProcThreadAttributeList(
+                    None, 1, 0, ctypes.byref(attr_size)
+                )
+                if attr_size.value == 0:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                attr_buf = ctypes.create_string_buffer(attr_size.value)
+                if not _kernel32.InitializeProcThreadAttributeList(
+                    attr_buf, 1, 0, ctypes.byref(attr_size)
+                ):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                attr_initialized = True
+                if not _kernel32.UpdateProcThreadAttribute(
+                    attr_buf,
+                    0,
+                    _PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    handle_array,
+                    ctypes.sizeof(handle_array),
+                    None,
+                    None,
+                ):
+                    raise ctypes.WinError(ctypes.get_last_error())
+
+                si_ex = _STARTUPINFOEXW()
+                si_ex.StartupInfo.cb = ctypes.sizeof(_STARTUPINFOEXW)
+                si_ex.StartupInfo.dwFlags = _STARTF_USESTDHANDLES
+                si_ex.StartupInfo.hStdInput = wintypes.HANDLE(stdin_r)
+                si_ex.StartupInfo.hStdOutput = wintypes.HANDLE(stdout_w)
+                si_ex.StartupInfo.hStdError = wintypes.HANDLE(stderr_w)
+                si_ex.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
                 pi = _PROCESS_INFORMATION()
 
                 # Win32 child processes inherit the parent's process error mode across
@@ -451,7 +514,7 @@ if _IS_WIN32:
                         creation_flags,
                         ctypes.cast(env_buf, ctypes.c_void_p) if env_buf is not None else None,
                         cwd_str,
-                        ctypes.byref(si),
+                        ctypes.byref(si_ex),
                         ctypes.byref(pi),
                     )
                     if not ok:
@@ -474,6 +537,9 @@ if _IS_WIN32:
             for h in (stdin_r, stdin_w, stdout_r, stdout_w, stderr_r, stderr_w, h_thread, h_proc):
                 _close_win32_handle(h)
             raise
+        finally:
+            if attr_initialized and attr_buf is not None:
+                _kernel32.DeleteProcThreadAttributeList(attr_buf)
 
         # Phase 2: Child exists in kernel with primary thread suspended at instruction 0.
         # Configure and attach the Job Object BEFORE calling ResumeThread. On any setup
@@ -566,6 +632,7 @@ def run_observed(
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                bufsize=0,
                 cwd=cwd,
                 env=env,
                 preexec_fn=lambda: _preexec(timeout_s, mem_mb, out_cap_bytes),
@@ -590,7 +657,6 @@ def run_observed(
     total_captured = 0
     output_limit = False
     timed_out = False
-    posix_reaped = False
 
     def _terminate_tree() -> None:
         if _IS_WIN32:
@@ -598,13 +664,9 @@ def run_observed(
             win_proc.terminate_tree()
         else:
             assert posix_proc is not None
-            with state_lock:
-                if posix_reaped:
-                    return
-                pgid = posix_proc.pid
             try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
+                os.killpg(posix_proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
                 pass
 
     def _write_stdin() -> None:
@@ -684,8 +746,6 @@ def run_observed(
             else:
                 assert posix_proc is not None
                 exit_code = posix_proc.wait(timeout=wait_budget)
-                with state_lock:
-                    posix_reaped = True
         except subprocess.TimeoutExpired:
             with state_lock:
                 if not output_limit:
@@ -699,8 +759,6 @@ def run_observed(
                 else:
                     assert posix_proc is not None
                     posix_proc.wait(timeout=5.0)
-                    with state_lock:
-                        posix_reaped = True
             except (OSError, subprocess.SubprocessError):
                 pass
 

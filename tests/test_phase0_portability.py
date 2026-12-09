@@ -234,6 +234,65 @@ def test_win32_job_setup_failure_kills_suspended_child_before_execution(
     assert not _is_pid_alive(spawned_pids[0]), "suspended child survived containment abort"
 
 
+@pytest.mark.skipif(not IS_WIN32, reason="Win32 PROC_THREAD_ATTRIBUTE_HANDLE_LIST is Windows-only")
+def test_win32_handle_list_blocks_unrelated_inheritable_handle(tmp_path):
+    """Unrelated inheritable handles in parent must NOT be inherited by child."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class _SA(ctypes.Structure):
+        _fields_ = [
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", ctypes.c_void_p),
+            ("bInheritHandle", wintypes.BOOL),
+        ]
+
+    kernel32.CreateEventW.argtypes = [
+        ctypes.POINTER(_SA),
+        wintypes.BOOL,
+        wintypes.BOOL,
+        wintypes.LPCWSTR,
+    ]
+    kernel32.CreateEventW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    sa = _SA()
+    sa.nLength = ctypes.sizeof(sa)
+    sa.lpSecurityDescriptor = None
+    sa.bInheritHandle = True
+    event_name = f"Local\\ReconXTestInherit_{os.getpid()}_{time.monotonic_ns()}"
+    ev_handle = kernel32.CreateEventW(ctypes.byref(sa), True, False, event_name)
+    assert ev_handle, "CreateEventW failed"
+    try:
+        handle_val = int(ev_handle)
+        probe = (
+            "import ctypes, sys; from ctypes import wintypes; "
+            "k = ctypes.WinDLL('kernel32', use_last_error=True); "
+            "k.GetHandleInformation.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]; "
+            "k.GetHandleInformation.restype = wintypes.BOOL; "
+            "flags = wintypes.DWORD(); "
+            f"ok = k.GetHandleInformation(wintypes.HANDLE({handle_val}), ctypes.byref(flags)); "
+            "stdin_data = sys.stdin.buffer.read(); "
+            "sys.stdout.buffer.write(b'INHERITED' if ok else b'ISOLATED:' + stdin_data); "
+            "sys.stderr.buffer.write(b'ERR_OK')"
+        )
+        obs = run_observed(
+            [sys.executable, "-c", probe],
+            b"ping",
+            timeout_s=5.0,
+            mem_mb=256,
+            out_cap_bytes=4096,
+        )
+        assert obs.exit_code == 0
+        assert obs.stdout == b"ISOLATED:ping"
+        assert obs.stderr == b"ERR_OK"
+    finally:
+        kernel32.CloseHandle(ev_handle)
+
+
 # ---------------------------------------------------------------------------
 # 1 (cont.). Descendant process-tree termination on timeout (Windows & POSIX)
 # ---------------------------------------------------------------------------
@@ -272,6 +331,46 @@ def test_timeout_terminates_descendant_process_tree(tmp_path):
             _force_kill_pid(grandchild_pid)
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX process-group kill after parent exit is POSIX-only",
+)
+def test_posix_timeout_kills_surviving_group_after_parent_exits(tmp_path):
+    """When a POSIX parent exits early leaving a descendant holding stdout/stderr
+    open, run_observed must still enforce timeout_s and SIGKILL the process group.
+    """
+    pid_file = tmp_path / "orphan_descendant.pid"
+    parent_code = (
+        "import subprocess, sys; "
+        "from pathlib import Path; "
+        "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"Path({str(pid_file)!r}).write_text(str(gc.pid), encoding='utf-8'); "
+        "sys.exit(0)"
+    )
+    obs = run_observed(
+        [sys.executable, "-c", parent_code],
+        b"",
+        timeout_s=0.8,
+        mem_mb=256,
+        out_cap_bytes=4096,
+    )
+    assert obs.timed_out is True
+    assert obs.exit_code == TIMEOUT_EXIT_CODE
+    assert obs.stdout == b""
+    assert pid_file.is_file(), "parent did not spawn background descendant"
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    try:
+        deadline = time.monotonic() + 1.5
+        while _is_pid_alive(grandchild_pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not _is_pid_alive(grandchild_pid), (
+            f"surviving POSIX descendant {grandchild_pid} was not killed after parent exit"
+        )
+    finally:
+        if _is_pid_alive(grandchild_pid):
+            _force_kill_pid(grandchild_pid)
+
+
 # ---------------------------------------------------------------------------
 # 2. Windows shim compilation failure classification & pipeline safety
 # ---------------------------------------------------------------------------
@@ -281,7 +380,7 @@ def test_timeout_terminates_descendant_process_tree(tmp_path):
 def test_compile_candidate_handles_win32_shim_failures_without_raising(
     tmp_path, monkeypatch, exc_cls
 ):
-    monkeypatch.setattr("reconx.candidate.sys.platform", "win32")
+    monkeypatch.setattr("reconx.candidate._IS_WIN32", True)
 
     def broken_shim(cc: str, timeout: float = 30.0) -> Path:
         raise exc_cls(
@@ -362,7 +461,7 @@ def test_pipeline_classifies_shim_failure_as_infrastructure_without_crashing(
     exp_root = runs_root / cfg.experiment_id
     generate_splits(cfg, exp_root / "splits")
 
-    monkeypatch.setattr("reconx.candidate.sys.platform", "win32")
+    monkeypatch.setattr("reconx.candidate._IS_WIN32", True)
 
     def broken_shim(cc: str, timeout: float = 30.0) -> Path:
         raise RuntimeError(r"C:\Users\secret_host_user\Temp\shim.c: fatal toolchain error")
