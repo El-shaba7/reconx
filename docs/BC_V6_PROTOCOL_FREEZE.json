@@ -1,0 +1,92 @@
+{
+  "schema": "recon-bc-v6-protocol-freeze-v1",
+  "frozen_at": "2026-10-17T02:05:00+03:00",
+  "frozen_before": "any v6 score was computed",
+  "research_question": "Does Arm C's Analyst + verified-evidence ledger + Implementer mediation improve exact observable-behavior reconstruction over Arm B's direct counterexample feedback, when operational conditions and resource budgets are controlled?",
+
+  "versions": {
+    "prompt_version": "recon-prompts-v6",
+    "delta_schema_version": "recon-delta-v2",
+    "config": "config/pilot-bc-v6.json",
+    "config_diff_vs_pilot_json": {"arms": "['B','C'] -- the ONLY difference; budgets, seeds, repetitions, targets, splits, endpoint and evaluator are byte-identical to the v5 baseline run"},
+    "structured_output_support": "NOT re-probed. The endpoint was probed in the immediately preceding iteration and silently ignores response_format/json_schema; nothing about the endpoint or backend changed since, so there is no concrete reason to spend a second live probe. Strict client-side schema + provenance validation remains mandatory."
+  },
+
+  "endpoint": {
+    "base_url": "https://api.kilo.ai/api/gateway",
+    "model": "cohere/north-mini-code:free",
+    "temperature": 0.0,
+    "max_tokens": 16384,
+    "max_http_attempts": 4,
+    "http_retry_scope": "transport only (429 and >=500); never repeats a model call, never reseeds, never reruns a cell",
+    "nondeterminism": "The endpoint is non-deterministic at temperature 0.0. Any single-seed comparison cannot separate arm effect from sampling noise. This is a stated limitation, not a controlled variable."
+  },
+
+  "design": {
+    "targets": ["binint", "cksum", "kvparse", "pktdec", "rld"],
+    "repetitions": 2,
+    "generator_seed": 20261015,
+    "model_seed": 777,
+    "splits": {"initial": 20, "refinement": 100, "heldout": 200, "policy": "byte-exact disjoint, regenerated from generator_seed, identical for both arms"},
+    "arms": ["B", "C"],
+    "cells_planned": 20,
+    "pairing_unit": "(target, replication) -- the same held-out byte inputs are compared for the B cell and the C cell of the same (target, rep). Paired differences are computed over all 10 planned pairs with no cell excluded."
+  },
+
+  "budget_policy": {
+    "per_cell": {
+      "model_calls_max_per_run": 12,
+      "wall_clock_max_s_per_run": 900,
+      "rounds_max": 3,
+      "counterexamples_per_round": 3,
+      "compile_repair_attempts": 1,
+      "oracle_exec_max_per_run": 4000,
+      "candidate_exec_max_per_run": 4000
+    },
+    "enforcement": "arms.py _model_call (lines 243-250) raises BudgetExhausted on ctx.calls_left() and ctx.time_left() BEFORE any dispatch. That function is shared by every arm, so the caps are identical and arm-independent.",
+    "symmetry": "IDENTICAL caps and identical stop conditions for B and C. Arms may naturally consume different numbers of calls (B does fewer calls per refinement than C because C adds an Analyst turn); the MAXIMUM allowed and the stop conditions are the same.",
+    "token_cap": "NOT ENFORCED. The runner has no per-cell completion-token cap and none was added, because adding one now would change the stopping rule after v5 outcomes were seen. Consequence: this comparison is CALL- AND WALL-CLOCK-MATCHED, NOT TOKEN-MATCHED. v5 used 32 calls/100,732 tokens for B vs 95 calls/40,454 tokens for C, so token consumption differs by arm. No claim of equal compute may be made.",
+    "total_budget": "No cross-cell reallocation. Each cell draws only from its own predeclared cap. Unused budget in one cell is never transferred to another, and no cell is rerun.",
+    "retry_policy": "NONE. No selective retries of any kind, for any arm, for any reason. Truncation and call failure consume budget and stand in the ITT denominator.",
+    "stopping_rule": "Run to completion of all 20 planned cells. No early stopping on observed score. Declared before execution and not revisable afterwards."
+  },
+
+  "outcomes": {
+    "primary": "ITT macro score: mean over ALL 10 planned cells per arm of the final held-out exact-match percentage (stdout bytes, stderr bytes and exit code all equal), with NO_CANDIDATE and candidate_broken scored as the predefined 0.0 already implemented. Unchanged failure-scoring policy; it is not modified after observing any v6 outcome.",
+    "secondary": [
+      "paired per-(target,replication) difference C - B in final held-out agreement",
+      "complete-case mean over SCORED cells only, reported separately and never substituted for ITT",
+      "round-0 (initial) agreement and the refinement delta (final minus round-0) per arm",
+      "exact-match rate per cell",
+      "protocol compliance: valid deltas / total refinement deltas, with a reason-specific breakdown",
+      "truncation count",
+      "NO_CANDIDATE count",
+      "candidate_broken count",
+      "model call count per cell",
+      "completion token count per cell",
+      "wall-clock seconds per cell and budget exhaustion"
+    ],
+    "uncertainty": "A normal-approximation two-sided t-interval on the 10 paired differences is reported and is explicitly DESCRIPTIVE. With n=10 on 5 author-written targets it is underpowered by construction; no hypothesis test, no p-value, no equivalence claim.",
+    "forbidden": [
+      "dropping failed cells from ITT",
+      "rerunning cells or arms after inspecting scores",
+      "tuning prompts, thresholds, budgets, seeds or splits after inspecting scores",
+      "declaring C superior on the basis of fewer truncations, more scored cells or a higher raw mean",
+      "any generalization beyond the 5 tested targets"
+    ]
+  },
+
+  "claim_separation": [
+    "1. Operational reliability: does each arm complete within the same resource envelope?",
+    "2. Protocol compliance: do the Analyst's delta citations satisfy the explicit evidence contract?",
+    "3. Behavioral accuracy: does the final reconstructed program match observable behavior?",
+    "4. Resource efficiency: accuracy and completion per call, per token and per wall-clock second."
+  ],
+
+  "protected_runs_immutable": [
+    "runs/reconx-final-20261016-200215",
+    "runs/reconx-armc-fix2-20261016-231804",
+    "runs/reconx-armc-fix3-20261017-000732",
+    "runs/reconx-bc-v5-20261017-004819"
+  ]
+}

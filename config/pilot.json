@@ -1,0 +1,33 @@
+{
+  "experiment_id": "pilot-v1",
+  "targets": ["pktdec", "binint", "rld", "cksum", "kvparse"],
+  "n_initial": 20,
+  "n_refinement": 100,
+  "n_heldout": 200,
+  "repetitions": 2,
+  "arms": ["A", "B", "C"],
+  "generator_seed": 20261015,
+  "model_seed": 777,
+  "budgets": {
+    "rounds_max": 3,
+    "counterexamples_per_round": 3,
+    "model_calls_max_per_run": 12,
+    "compile_repair_attempts": 1,
+    "wall_clock_max_s_per_run": 900,
+    "oracle_exec_max_per_run": 4000,
+    "candidate_exec_max_per_run": 4000
+  },
+  "process": {
+    "timeout_s": 2.0,
+    "mem_mb": 512,
+    "out_cap_bytes": 1048576
+  },
+  "backend": {
+    "kind": "openai_compat",
+    "temperature": 0.0,
+    "max_tokens": 16384,
+    "timeout_s": 180.0,
+    "max_http_attempts": 4,
+    "extra_body": {"reasoning_effort": "none"}
+  }
+}

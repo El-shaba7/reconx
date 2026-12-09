@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Build / run artifacts
+/build/
+/runs/
+*.so
+*.o
+
+# Secrets / local env
+.secrets/
+.env
+.env.*
+*.pem
+*.key
+id_rsa
+id_ed25519
+
+# Local/private
+ReconX-Vault/
+.obsidian/
+.DS_Store
+
+# Tool/agent temp
+/tmp/

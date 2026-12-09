@@ -1,0 +1,13 @@
+{
+  "protocol_version": "recon-prereg-v1",
+  "document": "docs/EXPERIMENT_DESIGN.md",
+  "description": "Frozen (pre-registered) experimental conditions. This file is the machine-readable, INDEPENDENT source of truth used by `reconx verify` to detect output-token-budget drift. It is NOT a runtime configuration: nothing reads it to construct a backend, and no environment variable can override it. The runtime value must be committed in the config file named below and must equal this one.",
+  "applies_to_experiment_id": "pilot-v1",
+  "config_file": "config/pilot.json",
+  "max_tokens": 16384,
+  "max_tokens_scope": "every model call, in every arm and every model-call role (analyst, implementer, implementer-repair)",
+  "max_tokens_change_policy": "frozen before launch; no change after any result has been observed unless an amendment is approved and frozen beforehand",
+  "diagnostic_only_configs": {
+    "config/pilot-slice.json": "Diagnostic slice (experiment_id 'pilot-slice-v1'): 1 target x 3 arms x 1 rep, its own output directory, never merged into the primary experiment. Its max_tokens (8192) is deliberately NOT synchronized and its outputs must never enter the confirmatory analysis."
+  }
+}

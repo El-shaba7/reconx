@@ -1,0 +1,204 @@
+"""Command-line interface.
+
+    python -m reconx build                       compile + strip native targets
+    python -m reconx splits [--config C]         (re)generate frozen input splits
+    python -m reconx run [--config C] [...]      execute the experiment matrix
+    python -m reconx eval [--config C]           held-out evaluation of all runs
+    python -m reconx report [--config C]         aggregate + go/no-go decision
+    python -m reconx verify [--config C]         verify the artifacts of a run
+    python -m reconx preflight [--config C]      read-only readiness check (no calls)
+    python -m reconx smoke                       NON-EXPERIMENTAL mock pipeline run
+                                                 (smoke -> eval -> report)
+
+The run command refuses to start an experimental (real-model) run when no
+endpoint is configured; it never silently substitutes a mock backend.
+
+End-to-end experimental workflow (all four stages are required):
+
+    python -m reconx preflight --config config/pilot.json --runs-root runs/<id>
+    python -m reconx run       --config config/pilot.json --runs-root runs/<id>
+    python -m reconx eval      --config config/pilot.json --runs-root runs/<id>
+    python -m reconx report    --config config/pilot.json --runs-root runs/<id>
+    python -m reconx verify    --config config/pilot.json --runs-root runs/<id>
+
+`verify` is read-only and exits non-zero when any run cell is missing or any
+held-out evaluation artifact is absent, so a pilot cannot be mistaken for a
+complete one.  `status=ok` is an execution record only, never a measure of
+behavioral correctness.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from .config import load_config
+from .runner import RUNS_ROOT, generate_splits, run_experiment, smoke_config, verify_splits
+from .targets import DEFAULT_BIN_DIR, build_targets
+
+
+def _add_config_arg(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--config", default=None, help="experiment config JSON")
+    p.add_argument("--runs-root", default=None, help="override runs root directory")
+
+
+def _runs_root_for(args, cfg) -> Path:
+    if args.runs_root:
+        return Path(args.runs_root)
+    return RUNS_ROOT
+
+
+def cmd_build(_args) -> int:
+    info = build_targets(DEFAULT_BIN_DIR)
+    for tid, i in info.items():
+        print(f"built {tid}: {i['path']} (stripped={i['stripped']})")
+    return 0
+
+
+def cmd_splits(args) -> int:
+    cfg = load_config(args.config)
+    root = _runs_root_for(args, cfg) / cfg.experiment_id
+    manifests = generate_splits(cfg, root / "splits")
+    ok = verify_splits(cfg, root / "splits")
+    for tid, m in manifests.items():
+        sizes = {s: v["n"] for s, v in m["splits"].items()}
+        print(f"{tid}: {sizes} disjoint={ok.get(tid)}")
+    return 0 if all(ok.values()) else 1
+
+
+def cmd_run(args) -> int:
+    cfg = load_config(args.config)
+    if args.targets:
+        cfg.targets = args.targets.split(",")
+    if args.arms:
+        cfg.arms = args.arms.split(",")
+    if args.reps is not None:
+        cfg.repetitions = args.reps
+    if cfg.backend.kind != "mock" and not cfg.backend.configured:
+        print("ERROR: no model endpoint configured (RECON_BASE_URL/RECON_MODEL). "
+              "Refusing to substitute a mock backend for an experimental run.",
+              file=sys.stderr)
+        return 2
+    backend = None
+    if args.backend == "pi":
+        cfg.backend.kind = "pi"
+    if args.backend == "mock" or cfg.backend.kind == "mock":
+        from .backend import MockBackend
+        backend = MockBackend()
+        print("WARNING: running with the NON-EXPERIMENTAL mock backend; "
+              "results are pipeline evidence only.", file=sys.stderr)
+    summary = run_experiment(cfg, _runs_root_for(args, cfg), backend=backend)
+    exp_root = Path(summary["runs_root"])
+    print(json.dumps({k: v for k, v in summary.items() if k != "runs"}, indent=2))
+    print(f"{summary['n_runs']} runs written to {exp_root}")
+    print("\nNEXT STEPS - the run is NOT complete until these are done "
+          "(evaluation is the only stage that opens the held-out split):")
+    overrides = ""
+    if args.targets:
+        overrides += f" --targets {args.targets}"
+    if args.arms:
+        overrides += f" --arms {args.arms}"
+    if args.reps is not None:
+        overrides += f" --reps {args.reps}"
+    for stage in ("eval", "report", "verify"):
+        print(f"  PYTHONPATH=src python -m reconx {stage} "
+              f"--config {args.config or '<config>'} "
+              f"--runs-root {exp_root.parent}{overrides}")
+    return 0
+
+
+def cmd_preflight(args) -> int:
+    from .preflight import preflight, render_preflight
+    cfg = load_config(args.config)
+    root = _runs_root_for(args, cfg)
+    result = preflight(cfg, root)
+    print(render_preflight(result))
+    return 0 if result["ok"] else 1
+
+
+def cmd_verify(args) -> int:
+    from .verify import render_verification, verify_artifacts
+    cfg = load_config(args.config)
+    runs_root = _runs_root_for(args, cfg) / cfg.experiment_id
+    result = verify_artifacts(cfg, runs_root)
+    print(render_verification(result))
+    return 0 if result["ok"] else 1
+
+
+def cmd_eval(args) -> int:
+    from .evaluate import evaluate_experiment
+    cfg = load_config(args.config)
+    runs_root = _runs_root_for(args, cfg) / cfg.experiment_id
+    out = evaluate_experiment(cfg, runs_root)
+    defects = out.get("_pipeline_defects") or []
+    for run_id, ev in sorted(out.items()):
+        if run_id.startswith("_"):
+            continue
+        print(f"{run_id}: {ev.get('result', '?')} "
+              f"final={ev['final']['agreement']}pp "
+              f"initial={(ev.get('initial') or {}).get('agreement', 'n/a')}pp")
+    if defects:
+        for d in defects:
+            print(f"PIPELINE DEFECT: {d}")
+    print(f"evaluated {len(out) - (1 if defects else 0)} cells; "
+          f"summary -> {runs_root / 'eval_summary.json'}")
+    return 1 if defects else 0
+
+
+def cmd_report(args) -> int:
+    from .report import build_report
+    cfg = load_config(args.config)
+    runs_root = _runs_root_for(args, cfg) / cfg.experiment_id
+    rep = build_report(cfg, runs_root)
+    print(f"decision: {rep['decision']['decision']}")
+    for r in rep["decision"]["rationale"]:
+        print(f"  - {r}")
+    print(f"report -> {runs_root / 'report.md'}")
+    return 0
+
+
+def cmd_smoke(args) -> int:
+    """NON-EXPERIMENTAL end-to-end pipeline check with the mock backend."""
+    from .evaluate import evaluate_experiment
+    from .report import build_report
+    cfg = smoke_config()
+    runs_root = _runs_root_for(args, cfg)
+    print("=== SMOKE RUN (NON-EXPERIMENTAL mock backend) ===")
+    summary = run_experiment(cfg, runs_root)
+    print(f"runs: {summary['n_runs']} -> {summary['runs_root']}")
+    ev = evaluate_experiment(cfg, runs_root / cfg.experiment_id)
+    print(f"evaluated {len(ev)} runs")
+    rep = build_report(cfg, runs_root / cfg.experiment_id)
+    print(f"decision (expected NON-EXPERIMENTAL): {rep['decision']['decision']}")
+    ok = rep["decision"]["decision"] == "NON-EXPERIMENTAL"
+    print("SMOKE", "OK" if ok else "FAILED")
+    return 0 if ok else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="reconx", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("build").set_defaults(func=cmd_build)
+    p = sub.add_parser("splits"); _add_config_arg(p); p.set_defaults(func=cmd_splits)
+    p = sub.add_parser("run"); _add_config_arg(p)
+    p.add_argument("--targets", default=None, help="comma-separated subset")
+    p.add_argument("--arms", default=None, help="comma-separated subset, e.g. A,B,C")
+    p.add_argument("--reps", type=int, default=None)
+    p.add_argument("--backend", default=None, choices=["mock", "pi"],
+                   help="force backend: mock (NON-EXPERIMENTAL) or pi (Pi CLI/Space Bunny)")
+    p.set_defaults(func=cmd_run)
+    p = sub.add_parser("eval"); _add_config_arg(p); p.set_defaults(func=cmd_eval)
+    p = sub.add_parser("report"); _add_config_arg(p); p.set_defaults(func=cmd_report)
+    p = sub.add_parser("verify"); _add_config_arg(p); p.set_defaults(func=cmd_verify)
+    p = sub.add_parser("preflight"); _add_config_arg(p); p.set_defaults(func=cmd_preflight)
+    p = sub.add_parser("smoke"); _add_config_arg(p); p.set_defaults(func=cmd_smoke)
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

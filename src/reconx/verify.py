@@ -1,0 +1,727 @@
+"""Read-only artifact verification for a completed experiment.
+
+Purpose: make the end-to-end workflow's last stage checkable.  The
+``pilot-real-20261016-020531`` pilot produced 30 ``run_result.json`` files
+but no ``eval.json`` / ``eval_summary.json`` / report, because evaluation is
+a separate CLI stage and nothing verified that it had been run.
+
+Under the approved P4-OP policy every planned cell
+``(target, arm, replication)`` must terminate in exactly one of two states,
+and both must produce an ``eval.json``:
+
+* ``SCORED``       - a terminal candidate exists; the held-out agreement is
+  measured (0.0 if that candidate never compiled);
+* ``NO_CANDIDATE`` - no candidate was ever saved; the agreement is the
+  *predefined* 0.0 and the run stays in the intention-to-treat denominator.
+
+``verify_artifacts`` answers, without writing anything and without making any
+model call:
+
+  1. Is the observed cell set exactly the planned set (no missing, no
+     unexpected, no duplicated cell)?
+  2. Does every cell have a ``run_result.json`` that resolves to ``SCORED``
+     or ``NO_CANDIDATE`` with internally consistent terminal-candidate and
+     technical-failure metadata?
+  3. Does every cell have a schema-valid ``eval.json``?  A missing or corrupt
+     evaluation artifact is a **pipeline defect**, never a zero outcome - and
+     a legitimate ``NO_CANDIDATE`` cell is never reported as a defect.
+  4. Was the primary metric computed from the held-out split only
+     (``heldout_n``), and is it the documented exact-observable agreement
+     (stdout/stderr/exit code, timeout/output-limit flags included)?
+  5. Does a run with no compilable candidate carry the predefined failure
+     score (agreement 0.0) rather than a manufactured value?
+  6. Is every technical/model/budget/infrastructure failure explicitly
+     classified, and does the report name every failed or missing run?
+
+``status == "ok"`` is an execution record only; it is never treated as
+behavioral correctness.  Only the held-out agreement value is the primary
+metric, and ``run_result.json`` deliberately contains no evaluation field.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from .config import ExperimentConfig
+from .provenance import REQUIRED_EXPERIMENT_KEYS, REQUIRED_FINGERPRINT_KEYS
+from .targets import REPO_ROOT
+
+OK_STATUSES = ("ok", "candidate_broken")
+TERMINAL_STATUSES = ("ok", "candidate_broken", "error", "budget_exhausted")
+OUTCOMES = ("SCORED", "NO_CANDIDATE")
+FAILURE_CATEGORIES = ("model_call", "budget_exhausted", "infrastructure",
+                      "prompt_budget")
+SCORINGS = ("measured", "measured_zero_uncompilable",
+            "predefined_zero_no_candidate")
+
+_CELL_RE = re.compile(r"^arm([A-Za-z0-9]+)_rep(\d+)$")
+
+REPRO_ERROR = "REPRODUCIBILITY METADATA"
+
+# Frozen, machine-readable source of truth for the pre-registered output-token
+# budget.  It is deliberately INDEPENDENT of both experiment_config.json and
+# report.json, so a report generated from an incorrect runtime configuration
+# cannot become the authority for what was preregistered.
+PREREG_PATH = REPO_ROOT / "docs" / "PREREGISTERED_PROTOCOL.json"
+TOKEN_DRIFT = "TOKEN BUDGET DRIFT"
+
+NOTE = ("status=ok is an execution record only; the primary metric is "
+        "held-out exact agreement in eval.json (stdout bytes, stderr bytes, "
+        "exit code; timeout and output-limit flags included)")
+
+
+def _load(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def expected_cells(cfg: ExperimentConfig) -> list[tuple[str, str, int]]:
+    return [(tid, arm, rep)
+            for tid in cfg.targets
+            for arm in cfg.arms
+            for rep in range(cfg.repetitions)]
+
+
+def cell_id(cell: tuple[str, str, int]) -> str:
+    tid, arm, rep = cell
+    return f"{tid}_arm{arm}_rep{rep}"
+
+
+def _empty(runs_root: Path, errors: list[str], n_expected: int) -> dict[str, Any]:
+    return {
+        "runs_root": str(runs_root), "ok": False, "errors": errors,
+        "warnings": [], "n_expected": n_expected, "n_present": 0,
+        "n_evaluated": 0, "n_technical_failures": 0, "n_scored": 0,
+        "n_no_candidate": 0, "n_candidate_broken": 0,
+        "n_model_call_failures": 0, "n_budget_exhausted": 0,
+        "n_infrastructure_failures": 0, "n_truncations": 0,
+        "n_pipeline_defects": len(errors), "n_duplicate_cells": 0,
+        "pipeline_defects": list(errors), "duplicate_cells": [],
+        "cells": [], "runs": [], "note": NOTE,
+    }
+
+
+def _check_candidate_metadata(cell: str, res: dict, run_dir: Path,
+                              errors: list[str]) -> dict[str, Any]:
+    """Validate final_candidate + technical_failure; return a summary."""
+    out: dict[str, Any] = {"outcome": None, "present": None, "round": None,
+                           "compiles": None, "category": None,
+                           "initial_generation": None, "refinement": None}
+    fc = res.get("final_candidate")
+    tf = res.get("technical_failure")
+    status = res.get("status")
+    if not isinstance(fc, dict):
+        errors.append(f"MISSING/INVALID final_candidate metadata: {cell}")
+        return out
+    for key in ("present", "round", "tag", "compiles", "path"):
+        if key not in fc:
+            errors.append(f"MISSING final_candidate.{key}: {cell}")
+    present = fc.get("present")
+    compiles = fc.get("compiles")
+    if not isinstance(present, bool):
+        errors.append(f"INVALID final_candidate.present (not a bool): {cell}")
+    if not isinstance(compiles, bool):
+        errors.append(f"INVALID final_candidate.compiles (not a bool): {cell}")
+    if present:
+        rnd_val = fc.get("round")
+        if not isinstance(rnd_val, int) or rnd_val < 0:
+            errors.append(
+                f"BAD final_candidate.round for present candidate: {cell} "
+                f"({rnd_val!r})")
+        if not isinstance(fc.get("tag"), str) or not fc.get("tag"):
+            errors.append(f"BAD final_candidate.tag for present candidate: {cell}")
+        rel = fc.get("path")
+        if not isinstance(rel, str) or not rel:
+            errors.append(f"BAD final_candidate.path for present candidate: {cell}")
+        elif not (run_dir / rel).is_file():
+            errors.append(f"MISSING candidate file {rel}: {cell}")
+    else:
+        for key in ("round", "tag", "path"):
+            if fc.get(key) is not None:
+                errors.append(
+                    f"INCONSISTENT final_candidate.{key} for absent candidate: "
+                    f"{cell} ({fc.get(key)!r} with present=false)")
+        if compiles is not False:
+            errors.append(
+                f"INCONSISTENT final_candidate.compiles for absent candidate: "
+                f"{cell} (must be false)")
+    outcome = res.get("outcome")
+    if outcome not in OUTCOMES:
+        errors.append(f"MISSING/INVALID outcome (SCORED|NO_CANDIDATE): {cell}")
+    elif present is True and outcome != "SCORED":
+        errors.append(f"INCONSISTENT outcome {outcome!r} with present candidate: {cell}")
+    elif present is False and outcome != "NO_CANDIDATE":
+        errors.append(f"INCONSISTENT outcome {outcome!r} without candidate: {cell}")
+    if status == "ok" and not (present is True and compiles is True):
+        errors.append(f"INCONSISTENT status=ok without a compiling candidate: {cell}")
+    if not isinstance(tf, dict):
+        errors.append(f"MISSING/INVALID technical_failure metadata: {cell}")
+    else:
+        failed = status not in OK_STATUSES
+        if tf.get("present") is not failed:
+            errors.append(
+                f"INCONSISTENT technical_failure.present ({tf.get('present')!r}) "
+                f"with status {status!r}: {cell}")
+        cat = tf.get("category")
+        if failed and cat not in FAILURE_CATEGORIES:
+            errors.append(
+                f"UNCLASSIFIED technical failure (category={cat!r}): {cell}")
+        if not failed and cat is not None:
+            errors.append(f"technical_failure.category set without failure: {cell}")
+        ig, rf = tf.get("initial_generation"), tf.get("refinement")
+        if not isinstance(ig, bool) or not isinstance(rf, bool):
+            errors.append(f"INVALID technical_failure stage flags: {cell}")
+        elif int(ig) + int(rf) != int(bool(failed)):
+            errors.append(
+                f"INCONSISTENT technical_failure stage flags "
+                f"(initial_generation={ig}, refinement={rf}, failed={failed}): {cell}")
+        elif failed and ig and present is True:
+            errors.append(
+                f"INCONSISTENT initial_generation=true with an available "
+                f"candidate: {cell}")
+        out.update({"category": cat, "initial_generation": ig, "refinement": rf})
+    if status not in TERMINAL_STATUSES:
+        errors.append(f"UNKNOWN run status {status!r}: {cell}")
+    out.update({"outcome": outcome, "present": present, "round": fc.get("round"),
+                "compiles": compiles})
+    return out
+
+
+def _check_eval(cell: str, ev: Any, res: dict, cand: dict,
+                cfg: ExperimentConfig, errors: list[str],
+                warnings: list[str], entry: dict[str, Any]) -> bool:
+    """Validate one eval.json. Returns True when it is schema-valid."""
+    if not isinstance(ev, dict):
+        errors.append(f"MALFORMED eval.json (not an object): {cell}")
+        return False
+    ok = True
+    for key in ("heldout_n", "result", "scoring", "terminal_candidate",
+                "final", "rounds"):
+        if key not in ev:
+            errors.append(f"MALFORMED eval.json (missing {key}): {cell}")
+            ok = False
+    if ev.get("heldout_n") != cfg.n_heldout:
+        errors.append(
+            f"BAD heldout_n in {cell}/eval.json: {ev.get('heldout_n')} "
+            f"!= {cfg.n_heldout}"
+            " (primary metric must be computed on the held-out split)")
+        ok = False
+    result = ev.get("result")
+    scoring = ev.get("scoring")
+    if result not in OUTCOMES:
+        errors.append(f"MALFORMED eval.json result {result!r}: {cell}")
+        ok = False
+    if scoring not in SCORINGS:
+        errors.append(f"MALFORMED eval.json scoring {scoring!r}: {cell}")
+        ok = False
+    if cand.get("outcome") is not None and result != cand["outcome"]:
+        errors.append(
+            f"INCONSISTENT outcome in {cell}: run_result={cand['outcome']!r} "
+            f"eval={result!r}")
+        ok = False
+    tc = ev.get("terminal_candidate")
+    if not isinstance(tc, dict) or tc.get("present") is not cand.get("present"):
+        errors.append(
+            f"INCONSISTENT terminal_candidate.present in {cell}/eval.json: "
+            f"{None if not isinstance(tc, dict) else tc.get('present')!r} "
+            f"!= {cand.get('present')!r}")
+        ok = False
+    for key in ("initial", "final"):
+        block = ev.get(key)
+        if block is None:
+            if key == "initial" and result == "SCORED":
+                errors.append(
+                    f"MALFORMED eval.json (missing initial block for a SCORED "
+                    f"run): {cell}")
+                ok = False
+            continue
+        if not isinstance(block, dict):
+            errors.append(f"MALFORMED eval.json {key} block: {cell}")
+            ok = False
+            continue
+        if block.get("n") != cfg.n_heldout:
+            errors.append(
+                f"BAD {key}.n in {cell}/eval.json: {block.get('n')} "
+                f"!= {cfg.n_heldout}")
+            ok = False
+        compiles, agree = block.get("compiles"), block.get("agreement")
+        if not isinstance(agree, (int, float)) or not (0.0 <= float(agree) <= 100.0):
+            errors.append(f"BAD {key}.agreement in {cell}/eval.json: {agree!r}")
+            ok = False
+        # documented convention: uncompilable candidate scores 0.0
+        if compiles is False and agree != 0.0:
+            errors.append(
+                f"INCONSISTENT SCORE in {cell}/eval.json: "
+                f"{key}.compiles=False but agreement={agree} "
+                "(uncompilable candidate must score 0.0)")
+            ok = False
+        if key == "final":
+            entry["final_agreement"] = agree
+            entry["final_compiles"] = compiles
+            if compiles is not cand.get("compiles"):
+                errors.append(
+                    f"INCONSISTENT final.compiles in {cell}: eval.json="
+                    f"{compiles!r} run_result.final_candidate="
+                    f"{cand.get('compiles')!r}")
+                ok = False
+            if cand.get("present") and block.get("round") != cand.get("round"):
+                errors.append(
+                    f"INCONSISTENT final.round in {cell}: eval.json="
+                    f"{block.get('round')!r} run_result.final_candidate="
+                    f"{cand.get('round')!r}")
+                ok = False
+        else:
+            entry["initial_agreement"] = agree
+            entry["initial_compiles"] = compiles
+    if result == "NO_CANDIDATE":
+        fin = ev.get("final") or {}
+        expected = {"round": None, "compiles": False, "agreement": 0.0,
+                    "n": cfg.n_heldout}
+        if {k: fin.get(k) for k in expected} != expected:
+            errors.append(
+                f"INCONSISTENT NO_CANDIDATE final block in {cell}/eval.json: "
+                f"{fin!r} (must be the predefined "
+                "{round:null, compiles:false, agreement:0.0, n:heldout})")
+            ok = False
+        if scoring != "predefined_zero_no_candidate":
+            errors.append(
+                f"INCONSISTENT scoring for NO_CANDIDATE cell {cell}: {scoring!r}")
+            ok = False
+    elif result == "SCORED" and scoring == "predefined_zero_no_candidate":
+        errors.append(f"INCONSISTENT scoring for SCORED cell {cell}: {scoring!r}")
+        ok = False
+    if ev.get("rounds") == [] and result == "SCORED":
+        warnings.append(f"{cell}: SCORED with an empty rounds list in eval.json")
+    return ok
+
+
+def _is_int(value: Any) -> bool:
+    """True for a genuine integer (bools are rejected despite int subclassing)."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def frozen_token_budget() -> tuple[Any, str | None]:
+    """Read the frozen output-token budget from the preregistration file.
+
+    Returns ``(value, error)``.  ``value`` is None whenever the preregistration
+    file is missing, malformed, or does not carry an integer ``max_tokens``;
+    there is deliberately no default, so a missing preregistration can never be
+    silently satisfied by a runtime value.
+    """
+    if not PREREG_PATH.is_file():
+        return None, f"{TOKEN_DRIFT}: preregistration file {PREREG_PATH} is missing"
+    data = _load(PREREG_PATH)
+    if not isinstance(data, dict):
+        return None, f"{TOKEN_DRIFT}: preregistration file {PREREG_PATH} is not a JSON object"
+    if "max_tokens" not in data:
+        return None, (f"{TOKEN_DRIFT}: preregistration file {PREREG_PATH} has no "
+                      "'max_tokens' field")
+    value = data["max_tokens"]
+    if not _is_int(value):
+        return None, (f"{TOKEN_DRIFT}: preregistered max_tokens is not an "
+                      f"integer: {value!r}")
+    return value, None
+
+
+def _check_token_budget(cell: str, res: dict, frozen: Any,
+                        errors: list[str]) -> bool:
+    """Compare one run's recorded cap against the frozen preregistered value."""
+    backend = res.get("backend")
+    if not isinstance(backend, dict) or "max_tokens" not in backend:
+        errors.append(
+            f"{TOKEN_DRIFT}: {cell}/run_result.json has no "
+            "backend.max_tokens metadata")
+        return False
+    value = backend.get("max_tokens")
+    if not _is_int(value):
+        errors.append(
+            f"{TOKEN_DRIFT}: {cell}/run_result.json backend.max_tokens is not "
+            f"an integer: {value!r}")
+        return False
+    if value != frozen:
+        errors.append(
+            f"{TOKEN_DRIFT}: {cell} ran with max_tokens={value} but "
+            f"{frozen} was preregistered")
+        return False
+    return True
+
+
+def _check_experiment_provenance(exp_cfg: Any, errors: list[str],
+                                warnings: list[str]) -> str | None:
+    """Validate the experiment-level provenance block; return its fingerprint.
+
+    A missing or malformed block is an error (metadata must never be silently
+    fabricated or defaulted).  An *unavailable* fact - e.g. no Git repository -
+    is reported as a warning, with the deterministic source fingerprint taking
+    over as the binding.
+    """
+    if not isinstance(exp_cfg, dict):
+        return None
+    prov = exp_cfg.get("provenance")
+    if not isinstance(prov, dict):
+        errors.append(
+            f"{REPRO_ERROR}: experiment_config.json has no provenance block; "
+            "the experiment is not bound to a code/compiler/runtime state")
+        return None
+    missing = [k for k in REQUIRED_EXPERIMENT_KEYS if k not in prov]
+    if missing:
+        errors.append(
+            f"{REPRO_ERROR}: experiment_config.json provenance is missing "
+            f"{', '.join(missing)}")
+    sf = prov.get("source_fingerprint")
+    fingerprint = None
+    if not isinstance(sf, dict):
+        errors.append(
+            f"{REPRO_ERROR}: provenance.source_fingerprint is missing or "
+            "malformed")
+    else:
+        absent = [k for k in REQUIRED_FINGERPRINT_KEYS if k not in sf]
+        if absent:
+            errors.append(
+                f"{REPRO_ERROR}: provenance.source_fingerprint is missing "
+                f"{', '.join(absent)}")
+        elif not isinstance(sf.get("fingerprint"), str) or not sf.get("fingerprint"):
+            errors.append(
+                f"{REPRO_ERROR}: provenance.source_fingerprint.fingerprint is "
+                f"not a non-empty string: {sf.get('fingerprint')!r}")
+        else:
+            fingerprint = sf["fingerprint"]
+    compiler = prov.get("compiler")
+    if isinstance(compiler, dict):
+        if compiler.get("available") and not compiler.get("version"):
+            errors.append(
+                f"{REPRO_ERROR}: provenance.compiler claims availability but "
+                "records no version")
+        elif not compiler.get("available"):
+            warnings.append(
+                f"{REPRO_ERROR}: no local C compiler identity was recorded")
+    runtime = prov.get("runtime")
+    if isinstance(runtime, dict) and not runtime.get("python"):
+        errors.append(f"{REPRO_ERROR}: provenance.runtime.python is missing")
+    git = prov.get("git")
+    if isinstance(git, dict) and not git.get("available"):
+        warnings.append(
+            f"{REPRO_ERROR}: no Git revision available ({git.get('error')}); "
+            "the deterministic source fingerprint is the binding")
+    prereg = prov.get("preregistration")
+    if isinstance(prereg, dict) and not prereg.get("sha256"):
+        errors.append(
+            f"{REPRO_ERROR}: provenance.preregistration.sha256 is missing; "
+            "the run is not bound to a frozen protocol file")
+    targets = prov.get("targets")
+    if isinstance(targets, dict) and not targets.get("available"):
+        errors.append(
+            f"{REPRO_ERROR}: provenance.targets reports no available oracle "
+            f"binary (missing: {', '.join(targets.get('missing') or []) or '?'})")
+    return fingerprint
+
+
+def _check_run_provenance(cell: str, res: dict, fingerprint: str | None,
+                          errors: list[str]) -> None:
+    """Every run must carry the experiment's source fingerprint."""
+    prov = res.get("provenance")
+    if not isinstance(prov, dict):
+        errors.append(
+            f"{REPRO_ERROR}: {cell}/run_result.json has no provenance block")
+        return
+    value = prov.get("source_fingerprint")
+    if not isinstance(value, str) or not value:
+        errors.append(
+            f"{REPRO_ERROR}: {cell}/run_result.json provenance has no "
+            "source_fingerprint")
+        return
+    if fingerprint and value != fingerprint:
+        errors.append(
+            f"{REPRO_ERROR}: {cell} was produced by source fingerprint "
+            f"{value[:16]}... but the experiment recorded {fingerprint[:16]}...")
+
+
+def verify_artifacts(cfg: ExperimentConfig, runs_root: Path) -> dict[str, Any]:
+    """Return a structured, read-only verification result.
+
+    ``errors`` non-empty means the artifact set is not admissible for
+    analysis.  ``warnings`` are informational and never flip the verdict.
+    """
+    runs_root = Path(runs_root)
+    cells = expected_cells(cfg)
+    if not runs_root.is_dir():
+        return _empty(runs_root, [f"runs root does not exist: {runs_root}"],
+                      len(cells))
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    pipeline_defects: list[str] = []
+    duplicate_cells: list[str] = []
+    checked: list[dict[str, Any]] = []
+    present = evaluated = 0
+    n_scored = n_no_candidate = 0
+    n_broken = n_model_call = n_budget = n_infra = n_trunc = 0
+    n_token_ok = 0
+    technical: list[str] = []
+
+    planned = set(cells)
+
+    # --- frozen output-token budget (preregistration is the authority) -----
+    frozen, frozen_err = frozen_token_budget()
+    if frozen_err:
+        errors.append(frozen_err)
+    experiment_fingerprint = None
+    if frozen is not None:
+        # experiment-level record of what was actually configured
+        exp_cfg = _load(runs_root / "experiment_config.json")
+        if not isinstance(exp_cfg, dict) or not isinstance(exp_cfg.get("backend"), dict):
+            errors.append(
+                f"{TOKEN_DRIFT}: experiment_config.json is missing or has no "
+                "backend block")
+        elif not _is_int((exp_cfg["backend"]).get("max_tokens")):
+            errors.append(
+                f"{TOKEN_DRIFT}: experiment_config.json backend.max_tokens is "
+                f"not an integer: {exp_cfg['backend'].get('max_tokens')!r}")
+        elif exp_cfg["backend"]["max_tokens"] != frozen:
+            errors.append(
+                f"{TOKEN_DRIFT}: experiment_config.json backend.max_tokens="
+                f"{exp_cfg['backend']['max_tokens']} but {frozen} was "
+                "preregistered")
+        if exp_cfg is not None:
+            experiment_fingerprint = _check_experiment_provenance(
+                exp_cfg, errors, warnings)
+
+    # --- no unexpected run directories (a stray cell is an integrity defect)
+    for tid in cfg.targets:
+        target_root = runs_root / tid
+        if not target_root.is_dir():
+            continue
+        for p in sorted(target_root.iterdir()):
+            m = _CELL_RE.match(p.name)
+            if not m or not p.is_dir():
+                continue
+            cell = (tid, m.group(1), int(m.group(2)))
+            if cell not in planned:
+                msg = f"UNEXPECTED CELL DIR: {tid}/{p.name} (not in the planned matrix)"
+                errors.append(msg)
+                pipeline_defects.append(msg)
+
+    for tid, arm, rep in cells:
+        run_id = cell_id((tid, arm, rep))
+        run_dir = runs_root / tid / f"arm{arm}_rep{rep}"
+        if not run_dir.is_dir():
+            msg = f"MISSING RUN DIR: {tid}/arm{arm}_rep{rep}"
+            errors.append(msg)
+            pipeline_defects.append(msg)
+            continue
+        res = _load(run_dir / "run_result.json")
+        if res is None:
+            msg = f"MISSING/INVALID run_result.json: {run_id}"
+            errors.append(msg)
+            pipeline_defects.append(msg)
+            continue
+        present += 1
+        if res.get("run_id") != run_id:
+            errors.append(f"run_id mismatch in {run_id}/run_result.json: "
+                          f"{res.get('run_id')!r} != {run_id!r}")
+        if res.get("arm") not in (None, arm) or res.get("rep") not in (None, rep):
+            errors.append(
+                f"CELL IDENTITY MISMATCH in {run_id}/run_result.json: "
+                f"arm={res.get('arm')!r} rep={res.get('rep')!r} in "
+                f"arm{arm}_rep{rep}")
+        if res.get("experimental") is False:
+            warnings.append(f"NON-EXPERIMENTAL (mock backend) run: {run_id}")
+
+        # token-budget drift is checked for EVERY run, before any eval.json
+        # consideration, so a run is never skipped for missing artifacts
+        if frozen is not None and _check_token_budget(run_id, res, frozen,
+                                                      errors):
+            n_token_ok += 1
+        _check_run_provenance(run_id, res, experiment_fingerprint, errors)
+
+        status = res.get("status")
+        category = res.get("failure_category")
+        if status not in OK_STATUSES:
+            technical.append(run_id)
+            if status == "budget_exhausted":
+                n_budget += 1
+            elif category == "model_call":
+                n_model_call += 1
+                # finish_reason is guaranteed by the technical_failure schema
+                # block; model_failure is the older detailed record
+                fr = (res.get("technical_failure") or {}).get("finish_reason")
+                if fr is None:
+                    fr = (res.get("model_failure") or {}).get("finish_reason")
+                if fr == "length":
+                    n_trunc += 1
+            elif category == "infrastructure":
+                n_infra += 1
+        elif status == "candidate_broken":
+            n_broken += 1
+
+        entry: dict[str, Any] = {"run_id": run_id, "status": status,
+                                 "failure_category": category,
+                                 "evaluated": True}
+        cand = _check_candidate_metadata(run_id, res, run_dir, errors)
+        if cand.get("outcome") == "SCORED":
+            n_scored += 1
+        elif cand.get("outcome") == "NO_CANDIDATE":
+            n_no_candidate += 1
+
+        ev = _load(run_dir / "eval.json")
+        if ev is None:
+            detail = f"MISSING EVAL ARTIFACT: {run_id} (status={status}"
+            detail += f", {category})" if category else ")"
+            errors.append(detail)
+            pipeline_defects.append(
+                f"MISSING/INVALID eval.json (pipeline defect): {run_id}")
+            entry["evaluated"] = False
+            checked.append(entry)
+            continue
+        evaluated += 1
+        _check_eval(run_id, ev, res, cand, cfg, errors, warnings, entry)
+        checked.append(entry)
+
+    # --- experiment-level artifacts -------------------------------------
+    summary = _load(runs_root / "eval_summary.json")
+    if summary is None:
+        errors.append("MISSING eval_summary.json (run `reconx eval`)")
+        pipeline_defects.append("MISSING/INVALID eval_summary.json")
+    else:
+        file_defects = summary.get("_pipeline_defects") or []
+        pipeline_defects += [f"eval stage: {d}" for d in file_defects]
+        if file_defects:
+            errors.append(
+                f"eval_summary.json records {len(file_defects)} pipeline "
+                "defect(s) (run directories missing at evaluation time)")
+        summary_cells = sorted(k for k in summary if not k.startswith("_"))
+        expected_keys = sorted(f"{tid}/arm{arm}_rep{rep}" for tid, arm, rep in cells)
+        missing_keys = [k for k in expected_keys if k not in summary_cells]
+        extra_keys = [k for k in summary_cells if k not in expected_keys]
+        for k in missing_keys:
+            errors.append(f"eval_summary.json is missing cell {k}")
+        for k in extra_keys:
+            errors.append(f"eval_summary.json has an unexpected cell {k}")
+        dupes = [k for k in set(summary_cells) if summary_cells.count(k) > 1]
+        if dupes:
+            duplicate_cells += dupes
+            errors.append(f"DUPLICATE CELL in eval_summary.json: {', '.join(dupes)}")
+
+    report = _load(runs_root / "report.json")
+    if report is None:
+        errors.append("MISSING/INVALID report.json (run `reconx report`)")
+    else:
+        md = runs_root / "report.md"
+        if not md.is_file():
+            errors.append("MISSING report.md (run `reconx report`)")
+        named = " ".join(report.get("technical_failures") or [])
+        # accept either the full run id (current report format) or the bare
+        # arm<N>_rep<K> directory name
+        missing = [r for r in technical
+                   if r not in named and r.split("_", 1)[-1] not in named]
+        if missing:
+            errors.append("report does not name technical failures: "
+                          + ", ".join(sorted(missing)))
+        rows = report.get("runs") or []
+        if isinstance(rows, list):
+            seen: dict[str, int] = {}
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                key = f"{row.get('target')}/{row.get('arm')}/{row.get('rep')}"
+                seen[key] = seen.get(key, 0) + 1
+            dupes = sorted(k for k, n in seen.items() if n > 1)
+            if dupes:
+                duplicate_cells += dupes
+                errors.append(f"DUPLICATE CELL in report rows: {', '.join(dupes)}")
+            reported_cells = {f"{r.get('target')}_arm{r.get('arm')}_rep{r.get('rep')}"
+                              for r in rows if isinstance(r, dict)}
+            for cell in cells:
+                if cell_id(cell) not in reported_cells:
+                    errors.append(
+                        f"report rows do not cover cell {cell_id(cell)}")
+        rdef = report.get("pipeline_defects")
+        if rdef is None:
+            warnings.append("report.json has no pipeline_defects field")
+        elif [d for d in pipeline_defects if d not in " ".join(rdef)]:
+            errors.append("report does not name pipeline defects: "
+                          + "; ".join(d for d in pipeline_defects
+                                      if d not in " ".join(rdef)))
+        if frozen is not None:
+            protocol = report.get("protocol")
+            if not isinstance(protocol, dict) or "max_tokens" not in protocol:
+                errors.append(
+                    f"{TOKEN_DRIFT}: report.json protocol block has no "
+                    "max_tokens metadata")
+            elif not _is_int(protocol.get("max_tokens")):
+                errors.append(
+                    f"{TOKEN_DRIFT}: report.json protocol.max_tokens is not an "
+                    f"integer: {protocol.get('max_tokens')!r}")
+            elif protocol["max_tokens"] != frozen:
+                errors.append(
+                    f"{TOKEN_DRIFT}: report.json protocol.max_tokens="
+                    f"{protocol['max_tokens']} but {frozen} was preregistered")
+
+    if duplicate_cells:
+        errors.append("duplicate cell identities present: "
+                      + ", ".join(sorted(set(duplicate_cells))))
+
+    n_defects = len(pipeline_defects) + len(set(duplicate_cells))
+    return {
+        "runs_root": str(runs_root),
+        "ok": not errors,
+        "errors": errors,
+        "warnings": warnings,
+        "n_expected": len(cells),
+        "n_present": present,
+        "n_evaluated": evaluated,
+        "n_technical_failures": len(technical),
+        "n_scored": n_scored,
+        "n_no_candidate": n_no_candidate,
+        "n_candidate_broken": n_broken,
+        "n_model_call_failures": n_model_call,
+        "n_budget_exhausted": n_budget,
+        "n_infrastructure_failures": n_infra,
+        "n_truncations": n_trunc,
+        "token_budget_preregistered": frozen,
+        "n_runs_token_budget_ok": n_token_ok,
+        "experiment_source_fingerprint": experiment_fingerprint,
+        "n_pipeline_defects": n_defects,
+        "n_duplicate_cells": len(set(duplicate_cells)),
+        "pipeline_defects": pipeline_defects,
+        "duplicate_cells": sorted(set(duplicate_cells)),
+        "cells": [cell_id(c) for c in cells],
+        "runs": checked,
+        "note": NOTE,
+    }
+
+
+def render_verification(result: dict[str, Any]) -> str:
+    """Human-readable verification summary (stdout only; writes nothing)."""
+    lines = [
+        f"runs root: {result['runs_root']}",
+        f"expected run cells: {result['n_expected']}",
+        f"run_result.json present: {result['n_present']}",
+        f"held-out evaluated: {result['n_evaluated']}",
+        (f"terminal state: scored={result.get('n_scored', 0)} "
+         f"no_candidate={result.get('n_no_candidate', 0)}"),
+        (f"technical failures: {result['n_technical_failures']} "
+         f"(model_call={result.get('n_model_call_failures', 0)}, "
+         f"truncations={result.get('n_truncations', 0)}, "
+         f"budget={result.get('n_budget_exhausted', 0)}, "
+         f"infrastructure={result.get('n_infrastructure_failures', 0)})"),
+        f"candidate_broken (scored 0.0): {result.get('n_candidate_broken', 0)}",
+        f"pipeline defects: {result.get('n_pipeline_defects', 0)}",
+        f"duplicate cells: {result.get('n_duplicate_cells', 0)}",
+        (f"token budget      : preregistered="
+         f"{result.get('token_budget_preregistered')} runs consistent="
+         f"{result.get('n_runs_token_budget_ok', 0)}"),
+    ]
+    for w in result["warnings"]:
+        lines.append(f"WARN  {w}")
+    for e in result["errors"]:
+        lines.append(f"ERROR {e}")
+    lines.append(f"VERIFY {'OK' if result['ok'] else 'FAILED'}")
+    if result["ok"]:
+        lines.append("  " + result["note"])
+    return "\n".join(lines)

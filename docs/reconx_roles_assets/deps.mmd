@@ -1,0 +1,37 @@
+flowchart LR
+  subgraph AI[AI Track]
+    A1[A1 Stabilize core\nexisting]
+    A2[A2 Evidence pipeline\nexisting/partial]
+    A3[A3 Counterexample ranking\nproposed]
+    A4[A4 Deterministic planner\nproposed]
+    A5[A5 Autonomy/product\nproposed]
+  end
+  subgraph CYB[Cyber Track]
+    C1[C1 Target metadata/provenance\nexisting]
+    C2[C2 ELF/PE intake\nproposed]
+    C3[C3 Sandbox/oracle safety\npartial]
+    C4[C4 AFL++\nproposed]
+    C5[C5 Ghidra\nproposed]
+    C6[C6 Frida\nproposed]
+    C7[C7 angr/Z3\nproposed]
+  end
+
+  C1 --> C2 --> C3 --> C4
+  C2 --> C5
+  C3 --> C6
+  C5 --> C7
+  A1 --> A2 --> A3 --> A4 --> A5
+  C3 --> A2
+  A2 --> C5
+  A2 --> C6
+  A2 --> C7
+  C4 --> A3
+  C7 --> A4
+  A4 -. security audit .-> A5
+
+  classDef existing fill:#1f6f43,stroke:#8fd19e,color:#f4fff7;
+  classDef partial fill:#8a5a00,stroke:#ffd38a,color:#fffaf0;
+  classDef proposed fill:#5a1f1f,stroke:#f2a6a6,color:#fff5f5;
+  class A1,A2,C1 existing;
+  class C3 partial;
+  class A3,A4,A5,C2,C4,C5,C6,C7 proposed;

@@ -1,0 +1,29 @@
+{
+  "experiment_id": "smoke",
+  "targets": ["pktdec", "binint"],
+  "n_initial": 5,
+  "n_refinement": 12,
+  "n_heldout": 20,
+  "repetitions": 1,
+  "arms": ["A", "B", "C"],
+  "generator_seed": 20261015,
+  "model_seed": 777,
+  "budgets": {
+    "rounds_max": 2,
+    "counterexamples_per_round": 2,
+    "model_calls_max_per_run": 8,
+    "compile_repair_attempts": 1,
+    "wall_clock_max_s_per_run": 300,
+    "oracle_exec_max_per_run": 2000,
+    "candidate_exec_max_per_run": 2000
+  },
+  "process": {
+    "timeout_s": 2.0,
+    "mem_mb": 512,
+    "out_cap_bytes": 1048576
+  },
+  "backend": {
+    "kind": "mock",
+    "model": "mock-backend-v1"
+  }
+}
