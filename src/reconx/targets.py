@@ -9,10 +9,17 @@ from __future__ import annotations
 import hashlib
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from .config import ProcessLimits
-from .observe import BASE_ENV, Observation, run_observed
+from .observe import (
+    BASE_ENV,
+    EXE_SUFFIX,
+    Observation,
+    ensure_win32_binmode_obj,
+    run_observed,
+)
 
 TARGET_IDS = ("pktdec", "binint", "rld", "cksum", "kvparse")
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -47,14 +54,23 @@ def build_targets(bin_dir: Path | None = None, strip_symbols: bool = True) -> di
     bin_dir = Path(bin_dir or DEFAULT_BIN_DIR)
     bin_dir.mkdir(parents=True, exist_ok=True)
     strip = shutil.which("strip") if strip_symbols else None
+    shim_args = (
+        [str(ensure_win32_binmode_obj(compiler))]
+        if sys.platform == "win32"
+        else []
+    )
     info: dict[str, dict] = {}
     for tid in TARGET_IDS:
         src = TARGET_SRC_DIR / f"{tid}.c"
         if not src.exists():
             raise NativeBuildError(f"missing target source: {src}")
-        out = bin_dir / tid
+        if sys.platform == "win32":
+            stale_elf = bin_dir / tid
+            if stale_elf.is_file():
+                stale_elf.unlink()
+        out = bin_dir / f"{tid}{EXE_SUFFIX}"
         proc = subprocess.run(
-            [compiler, "-O2", "-o", str(out), str(src)],
+            [compiler, "-O2", "-o", str(out), str(src), *shim_args],
             capture_output=True, env=BASE_ENV,
         )
         if proc.returncode != 0:
@@ -102,7 +118,7 @@ class TargetOracle:
 
 def load_oracle(target_id: str, limits: ProcessLimits, bin_dir: Path | None = None) -> TargetOracle:
     bin_dir = Path(bin_dir or DEFAULT_BIN_DIR)
-    path = bin_dir / target_id
+    path = bin_dir / f"{target_id}{EXE_SUFFIX}"
     if not path.exists():
         raise NativeBuildError(f"target binary not built: {path} (run `python -m reconx build`)")
     return TargetOracle(target_id, path, limits)

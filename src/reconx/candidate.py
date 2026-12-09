@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from .config import ProcessLimits
-from .observe import BASE_ENV, Observation, compile_failed_observation, run_observed
+from .observe import (
+    BASE_ENV,
+    EXE_SUFFIX,
+    Observation,
+    compile_failed_observation,
+    ensure_win32_binmode_obj,
+    run_observed,
+)
 
 _FENCE_RE = re.compile(r"```(?:c|C|cpp)?\s*\n(.*?)```", re.DOTALL)
 
@@ -58,13 +65,18 @@ def compile_candidate(source: str, workdir: Path, name: str = "cand",
     workdir = Path(workdir).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
     src = workdir / f"{name}.c"
-    out = workdir / name
+    out = workdir / f"{name}{EXE_SUFFIX}"
     src.write_text(source, encoding="utf-8", errors="surrogateescape")
-    cmd = [cc, "-O1", "-std=c11", "-o", str(out), str(src)]
     try:
+        shim_args = (
+            [str(ensure_win32_binmode_obj(cc, timeout=timeout))]
+            if sys.platform == "win32"
+            else []
+        )
+        cmd = [cc, "-O1", "-std=c11", "-o", str(out), str(src), *shim_args]
         proc = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=timeout, cwd=str(workdir), env=BASE_ENV,
+            cmd, capture_output=True,
+            timeout=timeout, cwd=str(workdir), env=BASE_ENV, check=False,
         )
     except subprocess.TimeoutExpired:
         return Candidate(source, False, None, "compile timed out")

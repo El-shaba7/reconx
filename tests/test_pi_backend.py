@@ -29,6 +29,14 @@ def _cp(returncode: int = 0, stdout: str = "", stderr: str = "") -> CompletedPro
                             stdout=stdout, stderr=stderr)
 
 
+@pytest.fixture(autouse=True)
+def _mock_pi_on_path(monkeypatch):
+    monkeypatch.setattr(
+        "reconx.pi_backend.shutil.which",
+        lambda name: "/usr/bin/pi" if name == "pi" else None,
+    )
+
+
 # ------------------------------------------------------------------ construction
 
 def test_pi_backend_defaults_to_xhigh_thinking():

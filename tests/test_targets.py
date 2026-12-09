@@ -7,6 +7,7 @@ targets/*.c (which are never shown to any model role).
 from __future__ import annotations
 
 import os
+import sys
 
 import pytest
 
@@ -123,7 +124,8 @@ def test_kvparse(oracle_factory):
 
 
 def test_timeout_convention_applied_identically(limits):
-    obs = run_observed(["sleep", "5"], b"", timeout_s=0.4,
-                       mem_mb=limits.mem_mb, out_cap_bytes=limits.out_cap_bytes)
+    obs = run_observed([sys.executable, "-c", "import time; time.sleep(5)"], b"",
+                       timeout_s=0.4, mem_mb=limits.mem_mb,
+                       out_cap_bytes=limits.out_cap_bytes)
     assert obs.timed_out is True
     assert obs.exit_code == 124
