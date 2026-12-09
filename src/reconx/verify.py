@@ -102,6 +102,7 @@ def _empty(runs_root: Path, errors: list[str], n_expected: int) -> dict[str, Any
         "n_infrastructure_failures": 0, "n_truncations": 0,
         "n_pipeline_defects": len(errors), "n_duplicate_cells": 0,
         "pipeline_defects": list(errors), "duplicate_cells": [],
+        "target_binaries": None,
         "cells": [], "runs": [], "note": NOTE,
     }
 
@@ -414,10 +415,61 @@ def _check_experiment_provenance(exp_cfg: Any, errors: list[str],
             f"{REPRO_ERROR}: provenance.preregistration.sha256 is missing; "
             "the run is not bound to a frozen protocol file")
     targets = prov.get("targets")
-    if isinstance(targets, dict) and not targets.get("available"):
+    if isinstance(targets, dict):
+        if not targets.get("available"):
+            errors.append(
+                f"{REPRO_ERROR}: provenance.targets reports no available oracle "
+                f"binary (missing: {', '.join(targets.get('missing') or []) or '?'})")
+        tmap = targets.get("targets")
+        if not isinstance(tmap, dict):
+            errors.append(
+                f"{REPRO_ERROR}: provenance.targets.targets is not an object")
+        else:
+            for tid, tmeta in sorted(tmap.items()):
+                if not isinstance(tmeta, dict):
+                    errors.append(
+                        f"{REPRO_ERROR}: provenance.targets.{tid} is not an object")
+                    continue
+                sha = tmeta.get("sha256")
+                if not isinstance(sha, str) or len(sha) != 64 or any(
+                    ch not in "0123456789abcdef" for ch in sha
+                ):
+                    errors.append(
+                        f"{REPRO_ERROR}: provenance.targets.{tid}.sha256 is "
+                        f"missing or invalid: {sha!r}")
+                stripped = tmeta.get("stripped")
+                if stripped is not None and not isinstance(stripped, bool):
+                    errors.append(
+                        f"{REPRO_ERROR}: provenance.targets.{tid}.stripped is "
+                        f"not a boolean: {stripped!r}")
+                if tmeta.get("error"):
+                    errors.append(
+                        f"{REPRO_ERROR}: provenance.targets.{tid} binary "
+                        f"inspection failed: {tmeta['error']}")
+                if "format" in tmeta and tmeta["format"] not in ("ELF", "PE/COFF"):
+                    errors.append(
+                        f"{REPRO_ERROR}: provenance.targets.{tid}.format is "
+                        f"not a valid executable format: {tmeta['format']!r}")
+                if "arch" in tmeta and (
+                    not isinstance(tmeta["arch"], str)
+                    or not tmeta["arch"]
+                    or tmeta["arch"] == "unknown"
+                ):
+                    errors.append(
+                        f"{REPRO_ERROR}: provenance.targets.{tid}.arch is "
+                        f"missing or unknown: {tmeta['arch']!r}")
+                if "size_bytes" in tmeta and (
+                    not _is_int(tmeta["size_bytes"]) or tmeta["size_bytes"] <= 0
+                ):
+                    errors.append(
+                        f"{REPRO_ERROR}: provenance.targets.{tid}.size_bytes "
+                        f"is not a positive integer: {tmeta['size_bytes']!r}")
+    if "prompt_version" in prov and (
+        not isinstance(prov.get("prompt_version"), str)
+        or not prov["prompt_version"]
+    ):
         errors.append(
-            f"{REPRO_ERROR}: provenance.targets reports no available oracle "
-            f"binary (missing: {', '.join(targets.get('missing') or []) or '?'})")
+            f"{REPRO_ERROR}: provenance.prompt_version is not a non-empty string")
     return fingerprint
 
 
@@ -471,6 +523,7 @@ def verify_artifacts(cfg: ExperimentConfig, runs_root: Path) -> dict[str, Any]:
     if frozen_err:
         errors.append(frozen_err)
     experiment_fingerprint = None
+    target_binaries_meta: dict[str, Any] | None = None
     if frozen is not None:
         # experiment-level record of what was actually configured
         exp_cfg = _load(runs_root / "experiment_config.json")
@@ -490,6 +543,10 @@ def verify_artifacts(cfg: ExperimentConfig, runs_root: Path) -> dict[str, Any]:
         if exp_cfg is not None:
             experiment_fingerprint = _check_experiment_provenance(
                 exp_cfg, errors, warnings)
+            if isinstance(exp_cfg, dict) and isinstance(exp_cfg.get("provenance"), dict):
+                tb = exp_cfg["provenance"].get("targets")
+                if isinstance(tb, dict):
+                    target_binaries_meta = tb
 
     # --- no unexpected run directories (a stray cell is an integrity defect)
     for tid in cfg.targets:
@@ -686,6 +743,7 @@ def verify_artifacts(cfg: ExperimentConfig, runs_root: Path) -> dict[str, Any]:
         "token_budget_preregistered": frozen,
         "n_runs_token_budget_ok": n_token_ok,
         "experiment_source_fingerprint": experiment_fingerprint,
+        "target_binaries": target_binaries_meta,
         "n_pipeline_defects": n_defects,
         "n_duplicate_cells": len(set(duplicate_cells)),
         "pipeline_defects": pipeline_defects,
@@ -717,6 +775,24 @@ def render_verification(result: dict[str, Any]) -> str:
          f"{result.get('token_budget_preregistered')} runs consistent="
          f"{result.get('n_runs_token_budget_ok', 0)}"),
     ]
+    tb = result.get("target_binaries")
+    if isinstance(tb, dict) and isinstance(tb.get("targets"), dict) and tb["targets"]:
+        parts = []
+        for tid, tmeta in sorted(tb["targets"].items()):
+            if not isinstance(tmeta, dict):
+                continue
+            fmt = tmeta.get("format") or "sha256-only"
+            arch = tmeta.get("arch")
+            size = tmeta.get("size_bytes")
+            detail = f"{tid}({fmt}"
+            if arch:
+                detail += f"/{arch}"
+            if _is_int(size):
+                detail += f"/{size}B"
+            detail += f"/stripped={tmeta.get('stripped')})"
+            parts.append(detail)
+        if parts:
+            lines.append("target binaries   : " + ", ".join(parts))
     for w in result["warnings"]:
         lines.append(f"WARN  {w}")
     for e in result["errors"]:

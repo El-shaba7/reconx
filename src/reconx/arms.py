@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Mapping
@@ -46,20 +47,30 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import PROMPT_VERSION
 from .backend import BackendBase, ModelResponse
 from .candidate import Candidate, compile_candidate, extract_c_source
 from .config import ExperimentConfig
 from .diff import Counterexample, diff_test, select_new
 from .ledger import Ledger, LedgerInvariantError
 from .observe import Observation
+from .prompts import (
+    ANALYST_PROMPT_TOKEN_UPPER_BOUND,
+    ANALYST_SYSTEM,
+    COMPILE_EVENT_MAX_DIAGNOSTIC,
+    IMPL_SYSTEM,
+    PROMPT_BUDGET_ESTIMATE,
+    analyst_user,
+    compile_repair_user,
+    estimate_token_upper_bound,
+    impl_initial_user,
+    impl_patch_user,
+    impl_spec_user,
+    messages,
+    select_analyst_evidence,
+)
 from .provenance import run_block as provenance_run_block
 from .targets import TargetOracle
-from .prompts import (ANALYST_SYSTEM, ANALYST_PROMPT_TOKEN_UPPER_BOUND,
-                      COMPILE_EVENT_MAX_DIAGNOSTIC, IMPL_SYSTEM,
-                      PROMPT_VERSION, PROMPT_BUDGET_ESTIMATE,
-                      analyst_user, compile_repair_user, estimate_token_upper_bound,
-                      impl_initial_user, impl_patch_user, impl_spec_user,
-                      messages, select_analyst_evidence)
 
 ARMS = ("A", "B", "C")
 # result statuses; ledger statuses map: ok/candidate_broken -> completed
@@ -669,6 +680,7 @@ def _c_refinement_exchange(ctx: RunContext, rnd: int, initial_rows,
     Returns ``(spec, source, candidate, compile_error, abort)``; ``abort`` is
     None to continue the loop.
     """
+    spec = ctx.effective_spec
     pending_events = ctx.compile_events[ctx.compile_events_delivered:]
     # Fix A + C: bound the serialized evidence and enforce a hard pre-call
     # prompt budget before any Analyst request.
@@ -702,6 +714,9 @@ def _c_refinement_exchange(ctx: RunContext, rnd: int, initial_rows,
     # strict structural delta: parse -> validate -> atomic commit
     spec_state = _apply_delta_response(
         ctx, resp.text, rnd, shown_ids, resp.finish_reason)
+    # Propagate the latest refined specification (not the stale Round-0 spec)
+    # to the Implementer in this round and all subsequent rounds.
+    spec = ctx.effective_spec
     # claims are still validated by the ledger (statuses + traceable ids)
     claims = _claims_from_strict_json(resp.text)
     _apply_claims(ctx, claims, rnd)
@@ -758,6 +773,40 @@ def _delta_state(ctx: RunContext, state: str, rnd: int, **extra) -> None:
     ctx.last_spec_state = state
 
 
+_BENIGN_FENCE_OPEN_RE = re.compile(r"^```(?:json)?[ \t]*\r?\n", re.IGNORECASE)
+
+
+def _unwrap_benign_json_fence(text: str | None) -> tuple[str, str | None]:
+    """Strip surrounding whitespace and at most one benign markdown JSON fence.
+
+    Handles accidental `` ```json ... ``` `` or `` ``` ... ``` `` wrappers around
+    an otherwise pure JSON reply without accepting leading/trailing prose,
+    non-JSON fence language tags, unclosed fences, or multiple fenced blocks.
+    """
+    if text is None:
+        return "", "empty response body"
+    s = text.lstrip("\ufeff").strip()
+    if not s:
+        return "", "empty response body"
+    if not s.startswith("```"):
+        return s, None
+    m = _BENIGN_FENCE_OPEN_RE.match(s)
+    if m is None:
+        first_nl = s.find("\n")
+        header = s if first_nl < 0 else s[:first_nl]
+        tag = header[3:].strip()
+        if tag and tag.lower() != "json":
+            return "", f"unsupported markdown fence tag {tag!r} (expected raw JSON)"
+        return "", "unclosed or malformed markdown fence"
+    body_and_close = s[m.end():]
+    if not body_and_close.endswith("```"):
+        return "", "unclosed markdown fence (trailing text or missing closing fence)"
+    inner = body_and_close[:-3].strip()
+    if not inner:
+        return "", "empty response body inside markdown fence"
+    return inner, None
+
+
 def _parse_delta_strict(text: str) -> tuple[dict | None, str | None]:
     """Parse a refinement reply as ONE raw JSON object. Strict by design.
 
@@ -778,6 +827,19 @@ def _parse_delta_strict(text: str) -> tuple[dict | None, str | None]:
     if not isinstance(parsed, dict):
         return None, "response is not a JSON object"
     return parsed, None
+
+
+def parse_delta_payload(text: str | None) -> tuple[dict | None, str | None]:
+    """Parse a delta reply, stripping benign whitespace / single JSON fences.
+
+    Unwraps surrounding whitespace or a single `` ```json ... ``` `` / `` ``` ... ``` ``
+    fence, then enforces strict single-object JSON parsing (no prose, no
+    nested/multiple fences, no malformed JSON).
+    """
+    unwrapped, uerr = _unwrap_benign_json_fence(text)
+    if uerr is not None:
+        return None, uerr
+    return _parse_delta_strict(unwrapped)
 
 
 def _validate_delta(parsed: dict, spec: str,
@@ -844,7 +906,10 @@ def _validate_delta(parsed: dict, spec: str,
             if set(op) != {"op", "text"}:
                 return None, None, None, "schema_validation_failed", (
                     f"op[{i}] add must have exactly op,text")
-            if not str(op["text"]).strip():
+            if not isinstance(op["text"], str):
+                return None, None, None, "schema_validation_failed", (
+                    f"op[{i}] add text is not a string")
+            if not op["text"].strip():
                 return None, None, None, "schema_validation_failed", (
                     f"op[{i}] add text is empty")
             continue
@@ -854,18 +919,29 @@ def _validate_delta(parsed: dict, spec: str,
             return None, None, None, "schema_validation_failed", (
                 f"op[{i}] {kind} must have exactly {sorted(required)}")
         anchor = op["match"]
-        if not isinstance(anchor, str) or not anchor:
+        if not isinstance(anchor, str):
+            return None, None, None, "schema_validation_failed", (
+                f"op[{i}] {kind} match is not a string")
+        if not anchor:
             return None, None, None, "anchor_validation_failed", (
                 f"op[{i}] {kind} has an empty anchor")
         if spec.count(anchor) != 1:
             return None, None, None, "anchor_validation_failed", (
                 f"op[{i}] {kind} anchor occurs {spec.count(anchor)}x (must be 1)")
-        if kind == "modify" and not str(op["replacement"]):
-            return None, None, None, "schema_validation_failed", (
-                f"op[{i}] modify replacement is empty")
-        if kind == "retire" and not str(op["reason"]).strip():
-            return None, None, None, "schema_validation_failed", (
-                f"op[{i}] retire reason is empty")
+        if kind == "modify":
+            if not isinstance(op["replacement"], str):
+                return None, None, None, "schema_validation_failed", (
+                    f"op[{i}] modify replacement is not a string")
+            if not op["replacement"]:
+                return None, None, None, "schema_validation_failed", (
+                    f"op[{i}] modify replacement is empty")
+        if kind == "retire":
+            if not isinstance(op["reason"], str):
+                return None, None, None, "schema_validation_failed", (
+                    f"op[{i}] retire reason is not a string")
+            if not op["reason"].strip():
+                return None, None, None, "schema_validation_failed", (
+                    f"op[{i}] retire reason is empty")
     return ops, no_change, just, "", None
 
 
@@ -911,7 +987,7 @@ def _apply_delta_response(ctx: RunContext, text: str, rnd: int,
                      raw_response=_bounded(text))
         ctx.notes.append(f"analyst round {rnd}: output truncated; spec unchanged")
         return "output_truncated"
-    parsed, perr = _parse_delta_strict(text)
+    parsed, perr = parse_delta_payload(text)
     if perr is not None or parsed is None:
         _delta_state(ctx, "invalid_json", rnd, error=perr or "unparseable",
                      raw_response=_bounded(text),
@@ -948,7 +1024,7 @@ def _claims_from_strict_json(text: str) -> list:
     claims array; any array present is still validated by the ledger before it
     can influence anything, and an unparseable reply yields no claims at all.
     """
-    parsed, err = _parse_delta_strict(text)
+    parsed, err = parse_delta_payload(text)
     if err is not None or not isinstance(parsed, dict):
         return []
     raw = parsed.get("claims")
@@ -1382,9 +1458,8 @@ def run_arm(ctx: RunContext) -> dict[str, Any]:
                 ctx.ledger.resolve_counterexample(
                     row["cex_id"], "resolved" if ok_final else "open")
 
-        if candidate is None or candidate.broken:
-            if status == RESULT_OK:
-                status = RESULT_BROKEN
+        if (candidate is None or candidate.broken) and status == RESULT_OK:
+            status = RESULT_BROKEN
     except BudgetExhausted as exc:
         ctx.notes.append(str(exc))
         status = RESULT_BUDGET
@@ -1400,7 +1475,7 @@ def run_arm(ctx: RunContext) -> dict[str, Any]:
         ctx.notes.append(str(exc))
         status = RESULT_ERROR
         failure_category = CATEGORY_MODEL_CALL
-    except Exception as exc:  # keep the run record even on unexpected failure
+    except Exception as exc:  # noqa: BLE001 - keep run record on unexpected failure
         ctx.notes.append(f"unexpected error: {type(exc).__name__}: {exc}")
         status = RESULT_ERROR
         failure_category = CATEGORY_INFRASTRUCTURE

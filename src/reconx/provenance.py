@@ -24,7 +24,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .targets import DEFAULT_BIN_DIR, REPO_ROOT
+from . import PROMPT_VERSION
+from .observe import EXE_SUFFIX
+from .targets import DEFAULT_BIN_DIR, REPO_ROOT, inspect_binary
 
 # Directories/files whose bytes fully determine an experiment's code.
 FINGERPRINT_ROOTS = ("src", "config")
@@ -138,31 +140,80 @@ def runtime_identity() -> dict[str, Any]:
     }
 
 
+def _metadata_record(meta: dict[str, Any]) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "format": meta.get("format"),
+        "arch": meta.get("arch"),
+        "size_bytes": meta.get("size_bytes"),
+        "stripped": meta.get("stripped"),
+        "sha256": meta.get("sha256"),
+    }
+    if meta.get("error") is not None:
+        record["error"] = meta["error"]
+    return record
+
+
+def _resolve_target_binary(directory: Path, tid: str) -> Path | None:
+    candidates = [directory / f"{tid}{EXE_SUFFIX}"]
+    if EXE_SUFFIX:
+        candidates.append(directory / tid)
+    else:
+        candidates.append(directory / f"{tid}.exe")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
 def target_binaries(target_info: dict[str, Any] | None = None,
                     bin_dir: Path | None = None) -> dict[str, Any]:
-    """sha256 of every oracle binary, reusing build_targets' hash algorithm.
+    """Metadata and sha256 of every oracle binary.
 
     ``target_info`` is the mapping returned by ``targets.build_targets``; when
-    omitted the existing binaries are hashed directly so the identity is still
-    recorded for a run that did not rebuild them.
+    omitted, existing binaries in ``bin_dir`` are inspected directly via pure-
+    stdlib header parsing so format, architecture, size, stripped status, and
+    sha256 are always recorded deterministically.
     """
+    declared = _declared_targets()
     out: dict[str, Any] = {"available": True, "bin_dir": None,
                            "targets": {}, "missing": []}
     if target_info:
         out["bin_dir"] = str(bin_dir or DEFAULT_BIN_DIR)
         for tid, info in sorted(target_info.items()):
-            out["targets"][tid] = {"sha256": info.get("sha256"),
-                                   "stripped": info.get("stripped")}
+            needs_inspect = any(
+                info.get(k) is None
+                for k in ("format", "arch", "size_bytes", "stripped", "sha256")
+            )
+            if needs_inspect and info.get("path"):
+                inspected = inspect_binary(
+                    info["path"], stripped_hint=info.get("stripped")
+                )
+                merged = {**inspected, **{k: v for k, v in info.items() if v is not None}}
+                out["targets"][tid] = _metadata_record(merged)
+            else:
+                out["targets"][tid] = _metadata_record(info)
+        out["missing"] = [tid for tid in declared if tid not in out["targets"]]
+        out["available"] = bool(out["targets"])
         return out
+
     directory = Path(bin_dir or DEFAULT_BIN_DIR)
     out["bin_dir"] = str(directory)
-    for tid in sorted({p.name for p in directory.glob("*") if p.is_file()}):
-        out["targets"][tid] = {"sha256": _sha256_file(directory / tid),
-                               "stripped": None}
+    matched_paths: set[Path] = set()
+    if directory.is_dir():
+        for tid in declared:
+            found = _resolve_target_binary(directory, tid)
+            if found is not None:
+                matched_paths.add(found.resolve())
+                out["targets"][tid] = _metadata_record(inspect_binary(found))
+        for p in sorted(directory.glob("*")):
+            if not p.is_file() or p.resolve() in matched_paths:
+                continue
+            key = p.stem if (p.suffix.lower() == ".exe" and p.stem in declared) else p.name
+            if key not in out["targets"]:
+                out["targets"][key] = _metadata_record(inspect_binary(p))
+    out["missing"] = [tid for tid in declared if tid not in out["targets"]]
     if not out["targets"]:
         out["available"] = False
-        out["missing"] = [tid for tid in _declared_targets() if
-                          not (directory / tid).exists()]
     return out
 
 
@@ -194,15 +245,17 @@ def preregistration(path: Path | None = None) -> dict[str, Any]:
 
 
 def collect(target_info: dict[str, Any] | None = None, cc: str | None = None,
-            root: Path | None = None) -> dict[str, Any]:
+            root: Path | None = None,
+            bin_dir: Path | None = None) -> dict[str, Any]:
     """Full provenance block for ``experiment_config.json``."""
     return {
         "schema": "recon-provenance-v1",
+        "prompt_version": PROMPT_VERSION,
         "source_fingerprint": source_fingerprint(root),
         "git": git_state(root),
         "compiler": compiler_identity(cc),
         "runtime": runtime_identity(),
-        "targets": target_binaries(target_info),
+        "targets": target_binaries(target_info, bin_dir=bin_dir),
         "preregistration": preregistration(),
     }
 
@@ -220,6 +273,7 @@ def run_block(block: dict[str, Any] | None) -> dict[str, Any]:
     compiler = block.get("compiler") or {}
     return {
         "schema": block.get("schema"),
+        "prompt_version": block.get("prompt_version"),
         "source_fingerprint": sf.get("fingerprint"),
         "git_commit": git.get("commit"),
         "git_dirty": git.get("dirty"),

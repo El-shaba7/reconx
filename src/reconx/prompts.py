@@ -17,9 +17,10 @@ goes through the Analyst's specification).
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
-PROMPT_VERSION = "recon-prompts-v6"
+from . import PROMPT_VERSION  # noqa: F401 - canonical re-export
 
 # --------------------------------------------------------------------------
 # byte rendering (lossless, deterministic)
@@ -74,7 +75,7 @@ def render_counterexample(input_bytes: bytes,
 # system prompts
 # --------------------------------------------------------------------------
 
-IMPL_SYSTEM = f"""You are the Implementer role in a black-box behavioral reconstruction system.
+IMPL_SYSTEM = """You are the Implementer role in a black-box behavioral reconstruction system.
 
 Your job: write ONE complete C11 program that reproduces an unknown program's
 observable behavior as exactly as possible.
@@ -103,7 +104,7 @@ Response format (strict):
   receive are available to you.
 """
 
-ANALYST_SYSTEM = f"""You are the Analyst role in a black-box behavioral reconstruction system.
+ANALYST_SYSTEM = """You are the Analyst role in a black-box behavioral reconstruction system.
 
 You receive the evidence ledger: oracle observations (input/output records of
 an unknown program) and counterexamples found by differential testing. You
@@ -142,13 +143,13 @@ Part 1: a markdown section beginning with exactly:
 each time, self-contained).
 
 Part 2: a fenced ```json block containing the claims update:
-{{
+{
   "claims": [
-    {{"text": "...", "scope": "...", "status": "Unknown|Supported|Refuted",
+    {"text": "...", "scope": "...", "status": "Unknown|Supported|Refuted",
       "supporting_evidence": ["<run_id>#obsNNNN", ...], "contradicting_evidence": ["obs-id", ...],
-      "notes": "..."}}
+      "notes": "..."}
   ]
-}}
+}
 Only reference evidence ids that appear in the ledger you were given.
 You have no tools, no file access, and no shell.
 """
@@ -212,14 +213,26 @@ DELTA_CONTRACT = """\n===== RESPONSE CONTRACT (strict) =====
 Your ENTIRE reply must be ONE raw JSON object and nothing else.
 - Do NOT write prose, markdown, a "## SPEC" heading, or ``` ``` fences.
 - Do NOT restate the current specification.
-- The object MUST have EXACTLY these five keys and no others:
+- Do NOT emit trailing commas, comments, or multiple JSON objects.
+- Every JSON string MUST be valid RFC 8259 JSON: escape inner double quotes as
+  `\\"` and backslashes as `\\\\`, keep `"justification"` concise on a single line,
+  and NEVER emit raw unescaped newlines, tabs, or control characters (0x00-0x1F)
+  inside any string literal.
+- The object MUST have EXACTLY these five keys with these exact JSON types and
+  no other keys:
   {
     "schema_version": "recon-delta-v2",
-    "spec_delta": [ ...one or more operation objects... ],
+    "spec_delta": [ ...one or more operation objects (array)... ],
     "no_change": false,
-    "justification": "<why, referring to the evidence ids below>",
+    "justification": "<non-empty single-line string referring to evidence ids>",
     "evidence_ids": ["<cex_id or obs_id copied verbatim from this prompt>"]
   }
+  Key types (mandatory):
+    * "schema_version": string, must equal "recon-delta-v2"
+    * "spec_delta": array of operation objects ([] ONLY when "no_change": true)
+    * "no_change": boolean (true or false, never a string)
+    * "justification": non-empty string
+    * "evidence_ids": array of strings
 - Operation objects, one of exactly these shapes:
     {"op": "add",    "text": "<the new requirement text>"}
     {"op": "modify", "match": "<VERBATIM substring of the current specification>",
@@ -242,10 +255,11 @@ Your ENTIRE reply must be ONE raw JSON object and nothing else.
 - If you conclude that nothing should change, you MUST still cite at least
   one citable id from the list unless that list is empty; an empty list is
   allowed only when "spec_delta" is also empty and "no_change" is true.
-- To report no change, use EXACTLY this object and nothing else:
-  {"schema_version": "recon-delta-v2", "spec_delta": [], "no_change": true,
-   "justification": "<why nothing needs to change>", "evidence_ids": ["<id>"]}
-  (no_change=true together with a non-empty spec_delta is invalid)
+- To report an empty / no-op delta (no change), use EXACTLY this raw JSON object
+  and nothing else:
+  {"schema_version": "recon-delta-v2", "spec_delta": [], "no_change": true, "justification": "<why nothing needs to change>", "evidence_ids": ["<id>"]}
+  (or `"evidence_ids": []` ONLY when the CITABLE EVIDENCE IDS list is empty;
+  no_change=true together with a non-empty spec_delta is invalid)
 - Any reply that is not one JSON object matching the above is INVALID and the
   current specification is kept unchanged.
 """
@@ -305,8 +319,12 @@ def _hex(value: bytes) -> str:
 
 
 def _render_evidence_item(idx: int, item) -> str:
-    lines = [f"[{idx}] kind={item['kind']} id={item['evidence_id']} "
-             f"verified={item['verified']}"]
+    lines = [
+        (
+            f"[{idx}] kind={item['kind']} id={item['evidence_id']} "
+            f"verified={item['verified']}"
+        )
+    ]
     if item.get("round") is not None:
         lines[0] += f" round={item['round']}"
     lines += [f"    input_hex            = {_hex(item['input'])}",
@@ -354,12 +372,16 @@ def verified_evidence_block(items) -> str:
 def impl_initial_user(observations: Sequence[Mapping[str, Any]]) -> str:
     """Shared initial prompt for Arms A and B (identical text by design)."""
     parts = [
-        "Reimplement the unknown program described by the following observed "
-        "input/output examples. These are the ONLY examples you get before your "
-        "first implementation is tested.\n",
+        (
+            "Reimplement the unknown program described by the following observed "
+            "input/output examples. These are the ONLY examples you get before your "
+            "first implementation is tested.\n"
+        ),
         CONTRACT_SUMMARY,
-        "\nEach numbered record is one invocation: input on stdin -> stdout, "
-        "stderr, exit status.\n",
+        (
+            "\nEach numbered record is one invocation: input on stdin -> stdout, "
+            "stderr, exit status.\n"
+        ),
     ]
     for i, obs in enumerate(observations):
         parts.append(
@@ -376,8 +398,10 @@ def impl_patch_user(source: str, counterexamples: Sequence[Mapping[str, Any]],
                     compile_error: str | None = None) -> str:
     """Arm B: raw counterexamples handed directly to the Implementer."""
     parts = [
-        "Your previous implementation failed on some inputs. Fix it so all "
-        "cases below behave exactly like the original program.\n",
+        (
+            "Your previous implementation failed on some inputs. Fix it so all "
+            "cases below behave exactly like the original program.\n"
+        ),
         CONTRACT_SUMMARY,
         "\nCURRENT CANDIDATE SOURCE:\n```c\n" + source + "\n```\n",
     ]
@@ -512,8 +536,10 @@ def impl_spec_user(spec: str, source: str | None,
     new keyword arguments reproduces the previous prompt exactly.
     """
     parts = [
-        "Update the implementation so it conforms to the behavioral "
-        "specification below.\n",
+        (
+            "Update the implementation so it conforms to the behavioral "
+            "specification below.\n"
+        ),
         CONTRACT_SUMMARY,
         "\nBEHAVIORAL SPECIFICATION:\n" + spec + "\n",
     ]
