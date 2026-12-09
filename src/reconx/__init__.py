@@ -6,8 +6,8 @@ No Ghidra, angr, Z3, fuzzing, planning agents, or equivalence proofs.
 
 __version__ = "0.1.0"
 
-# Version identifier recorded with every run and stored in the ledger.
-PROMPT_VERSION = "recon-prompts-v2"
+# Canonical prompt-contract version recorded in run artifacts, ledger, and provenance.
+PROMPT_VERSION = "recon-prompts-v6"
 
 # Arms
 ARM_A = "A"  # direct one-shot baseline

@@ -36,7 +36,8 @@ TRUNCATION_EVIDENCE_NEEDED = (
 )
 
 
-def preflight(cfg: ExperimentConfig, runs_root: Path | None = None) -> dict[str, Any]:
+def preflight(cfg: ExperimentConfig, runs_root: Path | None = None,
+              *, bin_dir: Path | None = None) -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
     info: dict[str, Any] = {}
@@ -164,11 +165,14 @@ def preflight(cfg: ExperimentConfig, runs_root: Path | None = None) -> dict[str,
         committed == frozen if frozen is not None else None)
 
     # --- provenance (what the confirmatory run would be bound to) ---------
-    prov = collect_provenance()
+    prov = collect_provenance(bin_dir=bin_dir)
     sf = prov.get("source_fingerprint") or {}
     git = prov.get("git") or {}
     compiler = prov.get("compiler") or {}
+    targets_prov = prov.get("targets") or {}
+    recorded_targets = targets_prov.get("targets") or {}
     info["provenance"] = {
+        "prompt_version": prov.get("prompt_version"),
         "source_fingerprint": sf.get("fingerprint"),
         "fingerprint_algorithm": sf.get("algorithm"),
         "n_source_files": sf.get("n_files"),
@@ -181,6 +185,25 @@ def preflight(cfg: ExperimentConfig, runs_root: Path | None = None) -> dict[str,
         "python": (prov.get("runtime") or {}).get("python"),
         "preregistration_sha256": (prov.get("preregistration") or {}).get("sha256"),
     }
+    info["target_binaries"] = {
+        "available": bool(targets_prov.get("available")),
+        "bin_dir": targets_prov.get("bin_dir"),
+        "missing": list(targets_prov.get("missing") or []),
+        "targets": {
+            tid: dict(recorded_targets[tid])
+            for tid in cfg.targets
+            if tid in recorded_targets and isinstance(recorded_targets[tid], dict)
+        },
+    }
+    for tid in cfg.targets:
+        tmeta = recorded_targets.get(tid)
+        if isinstance(tmeta, dict) and (
+            tmeta.get("error") or tmeta.get("format") == "unknown"
+        ):
+            errors.append(
+                f"TARGET BINARY METADATA INVALID ({tid}): "
+                f"{tmeta.get('error') or 'unrecognized binary format'}"
+            )
     if not info["provenance"]["source_fingerprint"]:
         errors.append(
             "PROVENANCE: the deterministic source fingerprint could not be "
@@ -240,8 +263,20 @@ def render_preflight(result: dict[str, Any]) -> str:
         f"splits on disk     : {i.get('splits_on_disk', 'n/a')}",
         "provenance         : "
         + ", ".join(f"{k}={v}" for k, v in i["provenance"].items()),
-        "required stages    :",
+        "target binaries    :",
     ]
+    tb_info = (i.get("target_binaries") or {}).get("targets") or {}
+    if tb_info:
+        for tid, tmeta in tb_info.items():
+            sha_short = (tmeta.get("sha256") or "?")[:12]
+            lines.append(
+                f"  {tid}: format={tmeta.get('format')} arch={tmeta.get('arch')} "
+                f"size={tmeta.get('size_bytes')}B stripped={tmeta.get('stripped')} "
+                f"sha256={sha_short}..."
+            )
+    else:
+        lines.append("  (none built on disk yet)")
+    lines.append("required stages    :")
     lines += [f"  {s}" for s in i["required_stages"]]
     lines.append("artifact expectations:")
     for k, v in i["artifact_expectations"].items():
