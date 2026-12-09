@@ -19,6 +19,7 @@ from .observe import (
     Observation,
     ensure_win32_binmode_obj,
     run_observed,
+    sanitize_infra_diagnostic,
 )
 
 TARGET_IDS = ("pktdec", "binint", "rld", "cksum", "kvparse")
@@ -54,11 +55,15 @@ def build_targets(bin_dir: Path | None = None, strip_symbols: bool = True) -> di
     bin_dir = Path(bin_dir or DEFAULT_BIN_DIR)
     bin_dir.mkdir(parents=True, exist_ok=True)
     strip = shutil.which("strip") if strip_symbols else None
-    shim_args = (
-        [str(ensure_win32_binmode_obj(compiler))]
-        if sys.platform == "win32"
-        else []
-    )
+    shim_args: list[str] = []
+    if sys.platform == "win32":
+        try:
+            shim_args = [str(ensure_win32_binmode_obj(compiler))]
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            detail = sanitize_infra_diagnostic(str(exc))
+            raise NativeBuildError(
+                f"Win32 binary-mode shim build failed: {detail}"
+            ) from exc
     info: dict[str, dict] = {}
     for tid in TARGET_IDS:
         src = TARGET_SRC_DIR / f"{tid}.c"

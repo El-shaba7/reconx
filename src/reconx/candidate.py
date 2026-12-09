@@ -17,6 +17,7 @@ from .observe import (
     compile_failed_observation,
     ensure_win32_binmode_obj,
     run_observed,
+    sanitize_infra_diagnostic,
 )
 
 _FENCE_RE = re.compile(r"```(?:c|C|cpp)?\s*\n(.*?)```", re.DOTALL)
@@ -49,6 +50,10 @@ class Candidate:
     # the real exit code). Additive only; defaults preserve every existing
     # construction site.
     compiler_exit: int | None = None
+    # True when compilation failed due to harness/toolchain infrastructure
+    # (e.g., Win32 binary-mode shim or missing compiler) rather than candidate C code.
+    infra_error: bool = False
+    failure_kind: str | None = None
 
     @property
     def broken(self) -> bool:
@@ -63,31 +68,73 @@ def compile_candidate(source: str, workdir: Path, name: str = "cand",
     # --runs-root) gcc would otherwise resolve the source against workdir
     # and die with "No such file or directory" without ever seeing the code.
     workdir = Path(workdir).resolve()
-    workdir.mkdir(parents=True, exist_ok=True)
-    src = workdir / f"{name}.c"
-    out = workdir / f"{name}{EXE_SUFFIX}"
-    src.write_text(source, encoding="utf-8", errors="surrogateescape")
     try:
-        shim_args = (
-            [str(ensure_win32_binmode_obj(cc, timeout=timeout))]
-            if sys.platform == "win32"
-            else []
+        workdir.mkdir(parents=True, exist_ok=True)
+        src = workdir / f"{name}.c"
+        out = workdir / f"{name}{EXE_SUFFIX}"
+        src.write_text(source, encoding="utf-8", errors="surrogateescape")
+    except OSError as exc:
+        detail = sanitize_infra_diagnostic(str(exc))
+        return Candidate(
+            source,
+            False,
+            None,
+            f"harness infrastructure failure (workdir_io): {detail}",
+            infra_error=True,
+            failure_kind="infrastructure",
         )
-        cmd = [cc, "-O1", "-std=c11", "-o", str(out), str(src), *shim_args]
+
+    shim_args: list[str] = []
+    if sys.platform == "win32":
+        try:
+            shim_args = [str(ensure_win32_binmode_obj(cc, timeout=timeout))]
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            detail = sanitize_infra_diagnostic(str(exc))
+            return Candidate(
+                source,
+                False,
+                None,
+                f"harness infrastructure failure (win32_binmode_shim): {detail}",
+                infra_error=True,
+                failure_kind="infrastructure",
+            )
+
+    cmd = [cc, "-O1", "-std=c11", "-o", str(out), str(src), *shim_args]
+    try:
         proc = subprocess.run(
             cmd, capture_output=True,
             timeout=timeout, cwd=str(workdir), env=BASE_ENV, check=False,
         )
     except subprocess.TimeoutExpired:
-        return Candidate(source, False, None, "compile timed out")
+        return Candidate(
+            source,
+            False,
+            None,
+            "compile timed out",
+            failure_kind="compile_timeout",
+        )
     except OSError as exc:
-        return Candidate(source, False, None, f"compiler unavailable: {exc}")
+        detail = sanitize_infra_diagnostic(str(exc))
+        return Candidate(
+            source,
+            False,
+            None,
+            f"compiler unavailable: {detail}",
+            infra_error=True,
+            failure_kind="infrastructure",
+        )
     stderr = proc.stderr.decode("utf-8", errors="replace")
     if proc.returncode != 0:
-        return Candidate(source, False, None,
-                         stderr or f"compiler exited {proc.returncode}",
-                         compiler_exit=proc.returncode)
-    return Candidate(source, True, out, stderr, compiler_exit=0)
+        return Candidate(
+            source,
+            False,
+            None,
+            stderr or f"compiler exited {proc.returncode}",
+            compiler_exit=proc.returncode,
+            infra_error=False,
+            failure_kind="compile_error",
+        )
+    return Candidate(source, True, out, stderr, compiler_exit=0, failure_kind=None)
 
 
 def candidate_observe(candidate: Candidate, input_bytes: bytes,
