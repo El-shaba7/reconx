@@ -250,6 +250,29 @@ CREATE TABLE IF NOT EXISTS action_reuse (
     created_at      TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS agent_llm_calls (
+    agent_call_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id          TEXT NOT NULL,
+    step            INTEGER NOT NULL,
+    round           INTEGER NOT NULL,
+    agent_id        TEXT NOT NULL,
+    call_kind       TEXT NOT NULL,
+    prompt_path     TEXT,
+    model_id        TEXT,
+    seed            INTEGER,
+    usage_available INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens   INTEGER,
+    completion_tokens INTEGER,
+    accepted_tokens INTEGER NOT NULL DEFAULT 0,
+    raw_tokens      INTEGER NOT NULL DEFAULT 0,
+    http_attempts   INTEGER NOT NULL DEFAULT 1,
+    latency_ms      INTEGER,
+    status          TEXT NOT NULL,
+    fallback_reason TEXT,
+    error           TEXT,
+    created_at      TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_obs_run ON observations(run_id, test_set);
 CREATE INDEX IF NOT EXISTS idx_cex_run ON counterexamples(run_id, round);
 CREATE INDEX IF NOT EXISTS idx_tool_run ON tool_invocations(run_id, step);
@@ -992,6 +1015,68 @@ class Ledger:
             d["summary"] = json.loads(d["summary_json"])
             out.append(d)
         return out
+
+    def record_agent_llm_call(
+        self,
+        *,
+        run_id: str,
+        step: int,
+        round_no: int,
+        agent_id: str,
+        call_kind: str,
+        prompt_path: str | None,
+        model_id: str | None,
+        seed: int | None,
+        usage_available: bool,
+        prompt_tokens: int | None,
+        completion_tokens: int | None,
+        accepted_tokens: int,
+        raw_tokens: int,
+        http_attempts: int,
+        latency_ms: int | None,
+        status: str,
+        fallback_reason: str | None = None,
+        error: str | None = None,
+    ) -> int:
+        if call_kind not in ("generate", "evaluate"):
+            raise LedgerInvariantError(f"unknown agent LLM call_kind: {call_kind!r}")
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO agent_llm_calls(run_id,step,round,agent_id,call_kind,"
+                "prompt_path,model_id,seed,usage_available,prompt_tokens,"
+                "completion_tokens,accepted_tokens,raw_tokens,http_attempts,"
+                "latency_ms,status,fallback_reason,error,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    str(run_id),
+                    int(step),
+                    int(round_no),
+                    str(agent_id),
+                    str(call_kind),
+                    prompt_path,
+                    model_id,
+                    int(seed) if seed is not None else None,
+                    int(bool(usage_available)),
+                    prompt_tokens,
+                    completion_tokens,
+                    int(accepted_tokens),
+                    int(raw_tokens),
+                    int(http_attempts),
+                    latency_ms,
+                    str(status),
+                    fallback_reason,
+                    error,
+                    _now(),
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_agent_llm_calls(self, run_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM agent_llm_calls WHERE run_id=? ORDER BY step, agent_call_id",
+            (run_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     # ----------------------------------------------------------------- views
     def claims_view(self, run_id: str) -> list[dict]:

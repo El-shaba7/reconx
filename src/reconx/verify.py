@@ -623,6 +623,47 @@ def _check_multi_agent_metadata(
                     f"{REPRO_ERROR}: cross-agent authorized_reuse recorded while ctap_enabled=False in {cell}[{idx}]"
                 )
 
+    agent_mode = res.get("agent_mode")
+    agent_llm_usage = res.get("agent_llm_usage")
+    if arm == "D" and agent_mode is not None and agent_mode not in (
+        "deterministic",
+        "llm",
+    ):
+        errors.append(f"{REPRO_ERROR}: invalid agent_mode {agent_mode!r} in {cell}")
+    if arm == "D" and isinstance(agent_llm_usage, dict):
+        bpol = agent_llm_usage.get("budget_policy")
+        per_agent = agent_llm_usage.get("per_agent")
+        if isinstance(bpol, dict) and isinstance(per_agent, dict):
+            max_calls_run = bpol.get("max_llm_calls_per_agent_per_run")
+            max_tok_run = bpol.get("max_llm_tokens_per_agent_per_run")
+            for aid, astats in sorted(per_agent.items()):
+                if not isinstance(astats, dict):
+                    continue
+                c_used = astats.get("calls_used")
+                a_tok = astats.get("accepted_tokens")
+                if (
+                    _is_int(max_calls_run)
+                    and _is_int(c_used)
+                    and c_used > max_calls_run
+                ):
+                    errors.append(
+                        f"{REPRO_ERROR}: agent {aid} exceeded max_llm_calls_per_agent_per_run "
+                        f"({c_used} > {max_calls_run}) in {cell}"
+                    )
+                if (
+                    _is_int(max_tok_run)
+                    and _is_int(a_tok)
+                    and a_tok > max_tok_run
+                ):
+                    errors.append(
+                        f"{REPRO_ERROR}: agent {aid} exceeded max_llm_tokens_per_agent_per_run "
+                        f"({a_tok} > {max_tok_run}) in {cell}"
+                    )
+                if agent_mode == "deterministic" and _is_int(c_used) and c_used > 0:
+                    errors.append(
+                        f"{REPRO_ERROR}: deterministic agent {aid} recorded {c_used} LLM calls in {cell}"
+                    )
+
     ledger_path = runs_root / "ledger.sqlite"
     if arm == "D" and ledger_path.is_file():
         try:
@@ -737,6 +778,33 @@ def _check_multi_agent_metadata(
                     if n_reuse_db != len(authorized_reuses):
                         errors.append(
                             f"LEDGER MISMATCH in {cell}: action_reuse ledger={n_reuse_db} != run_result={len(authorized_reuses)}"
+                        )
+                planner_llm_db = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM model_calls WHERE run_id=? AND role='planner'",
+                        (cell,),
+                    ).fetchone()[0]
+                )
+                if planner_llm_db > 0:
+                    errors.append(
+                        f"{REPRO_ERROR}: Arm D planner role made {planner_llm_db} LLM call(s) in {cell}"
+                    )
+                if "agent_llm_calls" in tables and isinstance(agent_llm_usage, dict):
+                    n_agent_db = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM agent_llm_calls WHERE run_id=?",
+                            (cell,),
+                        ).fetchone()[0]
+                    )
+                    total_usage_calls = agent_llm_usage.get("total_calls")
+                    if _is_int(total_usage_calls) and n_agent_db != total_usage_calls:
+                        errors.append(
+                            f"LEDGER MISMATCH in {cell}: agent_llm_calls ledger={n_agent_db} "
+                            f"!= run_result={total_usage_calls}"
+                        )
+                    if agent_mode == "deterministic" and n_agent_db > 0:
+                        errors.append(
+                            f"{REPRO_ERROR}: deterministic mode recorded {n_agent_db} agent_llm_calls in {cell}"
                         )
             finally:
                 conn.close()

@@ -174,7 +174,7 @@ model-call failure, never a compile failure. See
 Mock-backend runs are always reported as **NON-EXPERIMENTAL** and are never
 admissible as evidence.
 
-## Architecture evolution (Phases 0–4)
+## Architecture evolution (Phases 0–5)
 
 - **Phase 0 — Cross-Platform Containment & Dual CI (`observe.py`, `targets.py`, `candidate.py`, `.github/workflows/ci.yml`):**
   - POSIX process-group isolation (`rlimit` + `setsid` + `os.killpg` even after parent exit) and native Windows containment (`CREATE_SUSPENDED` Win32 Job Objects with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `STARTUPINFOEXW` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` explicit stdio handle allowlist, scoped `SetErrorMode`, and compile-time `win32_binmode` `_O_BINARY` CRT shim).
@@ -190,6 +190,10 @@ admissible as evidence.
   - Paired controlled CTAP ablation (`python -m reconx ablate-ctap` / `run_ctap_ablation`) running Arm D with `ctap_enabled=False` (own-instance visibility only, zero cross-agent adoptions) vs `ctap_enabled=True` (shared pool adoption/reuse) under identical 5-agent budgets and splits, writing `ablation_report.json` and `ablation_report.md` with strict separation between **Engineering Correctness** and **Empirical Observations**.
   - Order-independent sub-quota tournament selection (`code_sha256` ordering when `0 < max_cand_execs < num_compiling`) plus explicit `allocation_policy`, `evaluation_complete`, `unevaluated_indices`, and per-entrant `evidence_strength` (`"full"` / `"partial"` / `"none"`).
   - Bounded `STATIC_MAX_READ_BYTES` (4 MiB) binary reads, refined `_is_sensitive_string` path/secret redaction preserving benign `/` protocol tokens (`HTTP/1.1`, `a/b`, `key/val`), path-free `discover_re_tools()` capability checks (checks local `objdump`/`rizin`/`ghidra` availability without integrating full Ghidra decompilation into the execution loop), bounded `run_observed()` static instruction statistics (`inspect_disassembly()`, not symbolic execution or formal equivalence), and a deterministic seeded black-box mutation generator (`generate_fuzz_probes()`, not coverage-guided fuzzing).
+- **Phase 5 — Opt-In LLM-Backed CTAP Agents, Gemini Backend & Experimental Ablation (`backend.py`, `agent_runtime.py`, `ablation.py`, `ledger.py`, `verify.py`, `__main__.py`):**
+  - Added `GeminiBackend` (`--backend gemini`, configurable via `RECONX_GEMINI_MODEL`, defaulting to `gemini-2.5-flash`) resolving the API key exclusively at runtime from `GEMINI_API_KEY` or `.secrets/gemini_api_key.txt` (never printed, logged, or committed).
+  - Added opt-in `agent_mode` (`"deterministic"` default vs `"llm"` via `--agent-mode {deterministic,llm}`) on `run` and `ablate-ctap`: in `"llm"` mode, the 5 CTAP agents invoke the configured backend within per-agent `AgentBudgetPolicy` call/token caps to synthesize grounded proposals and perform semantic pool evaluation (`evaluate_pool_instance`), degrading fail-safely to deterministic fallback on budget exhaustion or malformed JSON while keeping the central Planner at **0 LLM calls**.
+  - Recorded per-agent LLM usage in `agent_llm_calls` (SQLite) and `run_result.json.agent_llm_usage` (verified by `verify.py`), and separated `NON-EXPERIMENTAL` mock ablation from `EXPERIMENTAL (real LLM backend)` runs in `ablation.py` (with explicit small-sample caveats when `targets < 3` or `reps < 3`).
 
 ## Limitations and future work
 

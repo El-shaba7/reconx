@@ -17,9 +17,13 @@ Secrets: the API key is never printed, never written to prompt logs (see
 
 from __future__ import annotations
 
+import json
+import os
+import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -31,6 +35,12 @@ Messages = Sequence[Mapping[str, str]]
 # config load (ValueError) and in the backend (BackendError).
 RESERVED_PAYLOAD_KEYS = frozenset(
     {"model", "messages", "temperature", "max_tokens", "stream", "seed"})
+
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_GEMINI_SECRETS_PATH = (
+    Path(__file__).resolve().parents[2] / ".secrets" / "gemini_api_key.txt"
+)
 
 
 class BackendError(RuntimeError):
@@ -214,6 +224,31 @@ def _mock_tool_analyst_delta(user_text: str) -> str:
     )
 
 
+def _mock_agent_policy_reply(role: str, user_text: str) -> str:
+    citable = _extract_mock_citable_ids(user_text)
+    if not citable:
+        citable = re.findall(r"\b[A-Za-z0-9_]+#(?:obs|cex)\d+\b(?!#oracle)", user_text)
+    if role.endswith(":evaluate"):
+        refs = re.findall(r"\bact-\d{4}-[0-9a-f]{16}\b", user_text)
+        return json.dumps(
+            {
+                "preferred_action_ref": refs[0] if refs else None,
+                "utility_bonus": 1.25,
+                "rationale": "mock LLM semantic utility evaluation over visible CTAP pool",
+            }
+        )
+    return json.dumps(
+        {
+            "hypothesis": "mock LLM protocol hypothesis grounded in cited observations",
+            "focus_evidence_ids": citable[:2],
+            "probe_k": 2,
+            "tournament_k": 2,
+            "selection_reason": "llm_targeted_boundary",
+            "probe_inputs_hex": ["00", "ff00"],
+        }
+    )
+
+
 class MockBackend(BackendBase):
     """Deterministic canned replies. NON-EXPERIMENTAL — never evidence."""
 
@@ -242,6 +277,8 @@ class MockBackend(BackendBase):
         user_text = str(messages[-1].get("content", "")) if messages else ""
         if role == "planner":
             text = _mock_planner_reply(user_text)
+        elif role and role.startswith("ctap_agent:"):
+            text = _mock_agent_policy_reply(role, user_text)
         elif role == "analyst":
             if (
                 "recon-delta-v2" in user_text
@@ -538,4 +575,357 @@ class OpenAICompatBackend(BackendBase):
                    + ")")
             return ModelResponse(text="", ok=False, error=self._scrub(err),
                                  **common)
+        return ModelResponse(text=text, ok=True, error=None, **common)
+
+
+# ---------------------------------------------------------------------------
+# Google Gemini REST backend (GEMINI_API_KEY or .secrets/gemini_api_key.txt)
+# ---------------------------------------------------------------------------
+
+
+def resolve_gemini_api_key(
+    api_key: str | None = None,
+    *,
+    secrets_path: str | Path | None = None,
+) -> tuple[str, str]:
+    """Resolve Gemini API key from explicit arg, env var, or ``.secrets/gemini_api_key.txt``.
+
+    Returns ``(stripped_key, source_label)``.  Raises a sanitized ``BackendError``
+    (never echoing any secret or absolute host path) if no key is configured.
+    """
+    if api_key is not None and api_key.strip():
+        return api_key.strip(), "explicit"
+    env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if env_key:
+        return env_key, "env:GEMINI_API_KEY"
+    candidate_path = (
+        Path(secrets_path)
+        if secrets_path is not None
+        else DEFAULT_GEMINI_SECRETS_PATH
+    )
+    try:
+        if candidate_path.is_file():
+            file_key = candidate_path.read_text(encoding="utf-8").strip()
+            if file_key:
+                return file_key, "file:.secrets/gemini_api_key.txt"
+    except OSError as exc:
+        raise BackendError(
+            f"Gemini API key file unreadable ({type(exc).__name__})"
+        ) from None
+    raise BackendError(
+        "Gemini API key missing: set GEMINI_API_KEY or create .secrets/gemini_api_key.txt"
+    )
+
+
+class GeminiBackend(BackendBase):
+    """Minimal Google Gemini ``generateContent`` HTTP backend with strict secret hygiene."""
+
+    experimental = True
+
+    def __init__(
+        self,
+        model: str | None = None,
+        *,
+        api_key: str | None = None,
+        secrets_path: str | Path | None = None,
+        api_base: str = DEFAULT_GEMINI_API_BASE,
+        timeout: float = 180.0,
+        retries: int = 3,
+        temperature: float = 0.0,
+        seed: int | None = None,
+        max_tokens: int = 16384,
+    ) -> None:
+        resolved_key, key_source = resolve_gemini_api_key(
+            api_key, secrets_path=secrets_path
+        )
+        env_model = os.environ.get("RECONX_GEMINI_MODEL", "").strip()
+        chosen_model = (
+            ((model or "").strip() or env_model or DEFAULT_GEMINI_MODEL)
+            .removeprefix("models/")
+        )
+        self._api_key = resolved_key
+        self.key_source = key_source
+        self.api_base = (api_base or DEFAULT_GEMINI_API_BASE).strip().rstrip("/")
+        self.model = chosen_model
+        self.model_id = chosen_model
+        self.timeout = float(timeout)
+        self.retries = max(0, int(retries))
+        self.temperature = float(temperature)
+        self.seed = seed
+        self.max_tokens = int(max_tokens)
+
+    def __repr__(self) -> str:
+        return (
+            f"GeminiBackend(model={self.model!r}, key_source={self.key_source!r}, "
+            f"max_tokens={self.max_tokens})"
+        )
+
+    def describe(self) -> dict[str, Any]:
+        """Secret-free description for logs, prompts, reports, and ``verify.py``."""
+        return {
+            "kind": "gemini",
+            "api_base": self.api_base,
+            "model": self.model,
+            "api_key": "set",
+            "key_source": self.key_source,
+            "temperature": self.temperature,
+            "seed": self.seed,
+            "max_tokens": self.max_tokens,
+            "timeout_s": self.timeout,
+            "max_http_attempts": self.retries + 1,
+            "experimental": True,
+        }
+
+    def _scrub(self, text: str) -> str:
+        if self._api_key:
+            text = text.replace(self._api_key, "***")
+        return text
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self._api_key,
+        }
+
+    def _build_payload(
+        self, messages: Messages, *, role: str | None, seed: int | None
+    ) -> dict[str, Any]:
+        sys_parts: list[str] = []
+        contents: list[dict[str, Any]] = []
+        for msg in messages:
+            m_role = str(msg.get("role", "user"))
+            m_text = str(msg.get("content", ""))
+            if m_role == "system":
+                if m_text:
+                    sys_parts.append(m_text)
+            else:
+                g_role = "model" if m_role == "assistant" else "user"
+                contents.append({"role": g_role, "parts": [{"text": m_text}]})
+        if not contents:
+            contents.append({"role": "user", "parts": [{"text": ""}]})
+
+        is_agent_call = bool(role and role.startswith("ctap_agent:"))
+        call_max_tokens = min(self.max_tokens, 1024) if is_agent_call else self.max_tokens
+        gen_cfg: dict[str, Any] = {
+            "temperature": self.temperature,
+            "maxOutputTokens": call_max_tokens,
+        }
+        effective_seed = seed if seed is not None else self.seed
+        if effective_seed is not None:
+            gen_cfg["seed"] = int(effective_seed)
+        if is_agent_call:
+            gen_cfg["responseMimeType"] = "application/json"
+        if "2.5" in self.model:
+            gen_cfg["thinkingConfig"] = {
+                "thinkingBudget": 0 if is_agent_call else 1024
+            }
+
+        payload: dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": gen_cfg,
+        }
+        if sys_parts:
+            payload["systemInstruction"] = {
+                "parts": [{"text": "\n\n".join(sys_parts)}]
+            }
+        return payload
+
+    def chat(
+        self,
+        messages: Messages,
+        *,
+        role: str | None = None,
+        seed: int | None = None,
+    ) -> ModelResponse:
+        url = f"{self.api_base}/models/{self.model}:generateContent"
+        payload = self._build_payload(messages, role=role, seed=seed)
+
+        attempts = 0
+        start = time.monotonic()
+        last_error = "request not attempted"
+        for attempt in range(self.retries + 1):
+            attempts += 1
+            try:
+                resp = requests.post(
+                    url,
+                    json=payload,
+                    headers=self._headers(),
+                    timeout=self.timeout,
+                )
+            except requests.RequestException as exc:
+                last_error = f"network error: {type(exc).__name__}"
+                if attempt < self.retries:
+                    time.sleep(min(2**attempt, 8))
+                continue
+            if resp.status_code == 200:
+                return self._parse(resp, attempts, start)
+            last_error = f"HTTP {resp.status_code}: {self._provider_error(resp)}"
+            retryable = resp.status_code in _RETRYABLE or resp.status_code >= 500
+            if retryable and attempt < self.retries:
+                time.sleep(min(2 ** (attempt + 1), 12))
+                continue
+            break
+        return ModelResponse(
+            text="",
+            ok=False,
+            model=self.model,
+            error=self._scrub(last_error),
+            usage_available=False,
+            http_attempts=attempts,
+            latency_ms=int((time.monotonic() - start) * 1000),
+        )
+
+    def _provider_error(self, resp: requests.Response) -> str:
+        try:
+            data = resp.json()
+        except ValueError:
+            return self._scrub(resp.text[:300])
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict):
+                parts = [
+                    str(err[k])[:200]
+                    for k in ("status", "message")
+                    if isinstance(err.get(k), str)
+                ]
+                if parts:
+                    return self._scrub("; ".join(parts))
+            if isinstance(err, str) and err:
+                return self._scrub(err[:200])
+        return self._scrub(resp.text[:300])
+
+    def _parse(
+        self, resp: requests.Response, attempts: int, start: float
+    ) -> ModelResponse:
+        latency = int((time.monotonic() - start) * 1000)
+        try:
+            data = resp.json()
+        except ValueError:
+            return ModelResponse(
+                text="",
+                ok=False,
+                model=self.model,
+                error="response was not valid JSON",
+                usage_available=False,
+                http_attempts=attempts,
+                latency_ms=latency,
+            )
+        if not isinstance(data, dict):
+            return ModelResponse(
+                text="",
+                ok=False,
+                model=self.model,
+                error=f"response JSON was not an object (got {type(data).__name__})",
+                usage_available=False,
+                http_attempts=attempts,
+                latency_ms=latency,
+            )
+
+        raw_usage = data.get("usageMetadata")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        pt = (
+            usage["promptTokenCount"]
+            if isinstance(usage.get("promptTokenCount"), int)
+            else None
+        )
+        ct = (
+            usage["candidatesTokenCount"]
+            if isinstance(usage.get("candidatesTokenCount"), int)
+            else None
+        )
+        rt = (
+            usage["thoughtsTokenCount"]
+            if isinstance(usage.get("thoughtsTokenCount"), int)
+            else None
+        )
+        if (
+            ct is None
+            and pt is not None
+            and isinstance(usage.get("totalTokenCount"), int)
+        ):
+            ct = max(0, int(usage["totalTokenCount"]) - pt - (rt or 0))
+        usage_avail = bool(usage and (pt is not None or ct is not None))
+        response_model = str(data.get("modelVersion") or self.model)
+
+        raw_cands = data.get("candidates")
+        cands = raw_cands if isinstance(raw_cands, list) else []
+        first = cands[0] if cands and isinstance(cands[0], dict) else {}
+        raw_finish = first.get("finishReason")
+        if raw_finish == "STOP":
+            finish = "stop"
+        elif raw_finish == "MAX_TOKENS":
+            finish = "length"
+        elif isinstance(raw_finish, str) and raw_finish:
+            finish = raw_finish.lower()
+        else:
+            finish = None
+
+        content_obj = first.get("content")
+        parts_raw = (
+            content_obj.get("parts")
+            if isinstance(content_obj, dict)
+            and isinstance(content_obj.get("parts"), list)
+            else []
+        )
+        text_chunks: list[str] = []
+        thought_chars = 0
+        for part in parts_raw:
+            if not isinstance(part, dict):
+                continue
+            p_text = part.get("text")
+            if part.get("thought") is True:
+                if isinstance(p_text, str):
+                    thought_chars += len(p_text)
+                continue
+            if isinstance(p_text, str):
+                text_chunks.append(p_text)
+        text = "".join(text_chunks)
+        reasoning_chars = thought_chars if thought_chars > 0 else None
+
+        common: dict[str, Any] = {
+            "model": response_model,
+            "response_model": response_model,
+            "http_attempts": attempts,
+            "latency_ms": latency,
+            "usage_available": usage_avail,
+            "prompt_tokens": pt,
+            "completion_tokens": ct,
+            "reasoning_tokens": rt,
+            "finish_reason": finish,
+            "content_chars": len(text),
+            "reasoning_field_chars": reasoning_chars,
+        }
+        if not cands:
+            fb = data.get("promptFeedback")
+            block = (
+                fb.get("blockReason")
+                if isinstance(fb, dict) and isinstance(fb.get("blockReason"), str)
+                else None
+            )
+            detail = f"; blockReason={block}" if block else ""
+            return ModelResponse(
+                text="",
+                ok=False,
+                error=self._scrub(f"empty Gemini candidates{detail}"),
+                **common,
+            )
+        if finish == "length":
+            return ModelResponse(
+                text="",
+                ok=False,
+                error=self._scrub(
+                    "incomplete generation: finish_reason='length' "
+                    f"(content_chars={len(text)}, completion_tokens={ct})"
+                ),
+                **common,
+            )
+        if not text:
+            return ModelResponse(
+                text="",
+                ok=False,
+                error=self._scrub(
+                    f"empty or missing Gemini message content (finish_reason={finish!r})"
+                ),
+                **common,
+            )
         return ModelResponse(text=text, ok=True, error=None, **common)

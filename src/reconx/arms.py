@@ -50,7 +50,15 @@ from typing import Any
 from . import ALL_ARMS as ARMS
 from . import PROMPT_VERSION
 from .action_pool import ActionPool, ActionPoolError, BudgetContext, EvidenceScope
-from .agent_runtime import AgentRegistry, AgentRunner
+from .agent_runtime import (
+    AGENT_MODE_DETERMINISTIC,
+    AGENT_MODE_LLM,
+    AgentBudgetPolicy,
+    AgentLLMCallRecord,
+    AgentRegistry,
+    AgentRunner,
+    normalize_agent_mode,
+)
 from .backend import BackendBase, ModelResponse
 from .candidate import Candidate, compile_candidate, extract_c_source
 from .config import ExperimentConfig
@@ -221,9 +229,13 @@ class RunContext:
     tool_invocations: list = field(default_factory=list)
     planner_decisions: list = field(default_factory=list)
     tournaments: list = field(default_factory=list)
-    # ---- Phase 3/4 CTAP runtime & ablation controls (Arm D only) --------
+    # ---- Phase 3–5 CTAP runtime, ablation & LLM-agent controls (Arm D) --
     ctap_enabled: bool = True
     fuzz_probes_enabled: bool = False
+    agent_mode: str = AGENT_MODE_DETERMINISTIC
+    agent_budget_policy: AgentBudgetPolicy | None = None
+    agent_llm_usage: dict | None = None
+    agent_llm_calls: list = field(default_factory=list)
     action_instances: list = field(default_factory=list)
     agent_proposals: list = field(default_factory=list)
     authorized_reuses: list = field(default_factory=list)
@@ -1455,9 +1467,94 @@ def _run_arm_d(
     bin_parent = Path(ctx.oracle.binary).resolve().parent
     allowed_roots = (DEFAULT_BIN_DIR, bin_parent)
 
-    # Phase 3 CTAP runtime state: explicit agents, run-scoped pool, no LLM calls.
+    effective_agent_mode = normalize_agent_mode(ctx.agent_mode)
+    ctx.agent_mode = effective_agent_mode
+
+    def _on_agent_llm_call(rec: AgentLLMCallRecord) -> None:
+        safe_agent = re.sub(r"[^A-Za-z0-9_\-]", "_", rec.agent_id)
+        prompt_file = (
+            ctx.prompts_dir
+            / f"agent_{rec.seq:03d}_{safe_agent}_{rec.call_kind}.json"
+        )
+        ctx.prompts_dir.mkdir(parents=True, exist_ok=True)
+        resp = rec.response
+        prompt_payload = {
+            "prompt_version": PROMPT_VERSION,
+            "role": rec.role,
+            "agent_id": rec.agent_id,
+            "call_kind": rec.call_kind,
+            "step": rec.step,
+            "round": synth_round,
+            "target": ctx.target_id,
+            "arm": ctx.arm,
+            "rep": ctx.rep,
+            "seed": rec.seed,
+            "model": ctx.backend.model_id,
+            "backend": ctx.backend.describe(),
+            "messages": list(rec.messages),
+            "status": rec.status,
+            "fallback_reason": rec.fallback_reason,
+            "accepted_tokens": rec.accepted_tokens,
+            "raw_tokens": rec.raw_tokens,
+            "response_error": resp.error,
+            "response_usage": resp.usage_dict(),
+            "response_text": _bounded(resp.text),
+            "response_finish_reason": resp.finish_reason,
+            "response_model": resp.response_model,
+        }
+        prompt_file.write_text(
+            json.dumps(prompt_payload, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        ctx.http_attempts += int(resp.http_attempts or 0)
+        ctx.ledger.record_agent_llm_call(
+            run_id=ctx.run_id,
+            step=rec.step,
+            round_no=synth_round,
+            agent_id=rec.agent_id,
+            call_kind=rec.call_kind,
+            prompt_path=str(prompt_file),
+            model_id=resp.model,
+            seed=rec.seed,
+            usage_available=resp.usage_available,
+            prompt_tokens=resp.prompt_tokens,
+            completion_tokens=resp.completion_tokens,
+            accepted_tokens=rec.accepted_tokens,
+            raw_tokens=rec.raw_tokens,
+            http_attempts=resp.http_attempts,
+            latency_ms=resp.latency_ms,
+            status=rec.status,
+            fallback_reason=rec.fallback_reason,
+            error=resp.error,
+        )
+        ctx.agent_llm_calls.append(
+            {
+                "seq": rec.seq,
+                "step": rec.step,
+                "round": synth_round,
+                "agent_id": rec.agent_id,
+                "call_kind": rec.call_kind,
+                "status": rec.status,
+                "fallback_reason": rec.fallback_reason,
+                "accepted_tokens": rec.accepted_tokens,
+                "raw_tokens": rec.raw_tokens,
+                "prompt_tokens": resp.prompt_tokens,
+                "completion_tokens": resp.completion_tokens,
+                "usage_available": resp.usage_available,
+            }
+        )
+
+    # Phase 3–5 CTAP runtime state: explicit agents, run-scoped pool, zero planner LLM calls.
     agent_registry = AgentRegistry()
-    agent_runner = AgentRunner(agent_registry, ctap_enabled=ctx.ctap_enabled)
+    agent_runner = AgentRunner(
+        agent_registry,
+        budget_policy=ctx.agent_budget_policy,
+        ctap_enabled=ctx.ctap_enabled,
+        agent_mode=effective_agent_mode,
+        backend=ctx.backend if effective_agent_mode == AGENT_MODE_LLM else None,
+        run_seed=ctx.seed,
+        on_llm_call=_on_agent_llm_call,
+    )
     ctap_pool = ActionPool(ctx.run_id, agent_registry)
     ctap_recent_refs: list[str] = []
 
@@ -1619,6 +1716,38 @@ def _run_arm_d(
                 oracle_execs_remaining=oracle_rem,
                 cand_execs_remaining=cand_rem,
             )
+            sanitized_ev_ctx: dict[str, Any] | None = None
+            if effective_agent_mode == AGENT_MODE_LLM:
+                sanitized_ev_ctx = {
+                    "sample_observations": [
+                        {
+                            "obs_id": r["obs_id"],
+                            "input_hex": r["input"][:32].hex(),
+                            "stdout_hex_preview": r["stdout"][:32].hex(),
+                            "exit": r["exit"],
+                        }
+                        for r in (initial_rows[:4] + probe_rows[-4:])
+                    ],
+                    "static_overview": (
+                        {
+                            "format": static_facts.get("format"),
+                            "arch": static_facts.get("arch"),
+                            "size_bytes": static_facts.get("size_bytes"),
+                            "strings": list(static_facts.get("strings") or [])[:8],
+                        }
+                        if static_facts
+                        else None
+                    ),
+                    "failure_clusters": (
+                        {
+                            "n_counterexamples": diff_summary.get("n_counterexamples"),
+                            "dominant_mode": diff_summary.get("dominant_mode"),
+                        }
+                        if diff_summary
+                        else None
+                    ),
+                    "has_compile_error": bool(compile_error),
+                }
             step_result = agent_runner.run_step(
                 ctap_pool,
                 step=step,
@@ -1630,7 +1759,9 @@ def _run_arm_d(
                 recent_actions=tuple(action_history),
                 recent_refs=tuple(ctap_recent_refs),
                 ctap_enabled=ctx.ctap_enabled,
+                evidence_context=sanitized_ev_ctx,
             )
+            ctx.agent_llm_usage = agent_runner.llm_usage_summary()
             known_instance_refs = {str(row.get("action_ref")) for row in ctx.action_instances}
             for instance in step_result.new_instances:
                 ctx.ledger.record_action_instance(instance)
@@ -1804,6 +1935,38 @@ def _run_arm_d(
                 step_index=step,
                 seed=ctx.seed,
             )
+            if (
+                effective_agent_mode == AGENT_MODE_LLM
+                and len(chosen) < decision.probe_k
+                and decision.action_ref
+            ):
+                inst_row = next(
+                    (
+                        r
+                        for r in ctx.action_instances
+                        if r.get("action_ref") == decision.action_ref
+                    ),
+                    None,
+                )
+                llm_hex = (
+                    (inst_row.get("context") or {}).get("llm_probe_inputs_hex")
+                    if isinstance(inst_row, dict)
+                    else None
+                )
+                if isinstance(llm_hex, list):
+                    already = probed_inputs | disclosed | {b for b, _r in chosen}
+                    for hx in llm_hex:
+                        if len(chosen) >= decision.probe_k:
+                            break
+                        if not isinstance(hx, str):
+                            continue
+                        try:
+                            raw_b = bytes.fromhex(hx)
+                        except ValueError:
+                            continue
+                        if raw_b not in already:
+                            already.add(raw_b)
+                            chosen.append((raw_b, "llm_synthesized_probe"))
             rem_oracle = max(
                 0, ctx.budgets.oracle_exec_max_per_run - ctx.oracle.exec_count
             )
@@ -2253,6 +2416,7 @@ def _run_arm_d(
 
         step += 1
 
+    ctx.agent_llm_usage = agent_runner.llm_usage_summary()
     return rounds_used, candidate, final_mismatch_ids
 
 
@@ -2558,6 +2722,8 @@ def run_arm(ctx: RunContext) -> dict[str, Any]:
         "planner_decisions": ctx.planner_decisions,
         "tournaments": ctx.tournaments,
         "ctap_enabled": bool(ctx.ctap_enabled) if ctx.arm == "D" else None,
+        "agent_mode": ctx.agent_mode if ctx.arm == "D" else None,
+        "agent_llm_usage": ctx.agent_llm_usage if ctx.arm == "D" else None,
         "action_instances": ctx.action_instances,
         "agent_proposals": ctx.agent_proposals,
         "authorized_reuses": ctx.authorized_reuses,

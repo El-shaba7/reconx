@@ -415,7 +415,7 @@ defects aren't zeros.
 
 ---
 
-## 13. Exploratory Arm D, CTAP & Tooling Data Flow (Phases 2–4)
+## 13. Exploratory Arm D, CTAP & Tooling Data Flow (Phases 2–5)
 
 In exploratory **Arm D** (`arms._run_arm_d`), additional structured artifacts
 and SQLite tables extend the run ledger without altering frozen A/B/C schemas:
@@ -432,6 +432,8 @@ and SQLite tables extend the run ledger without altering frozen A/B/C schemas:
 - **Tournaments (`tournament.py` → `tournament_evaluations` table & `run_result.json.tournaments`):**
   - `evaluate_tournament` allocates `max_cand_execs` fairly across compiling entrants and ranks by compilation, evaluation tier, pass rate, evaluated-input parity, zero faults, and source size.
 - **Controlled CTAP ablation (`ablation.py` / `reconx ablate-ctap`):**
-  - Runs paired `without_ctap` (`ctap_enabled=False`) and `with_ctap` (`ctap_enabled=True`) Arm D sub-experiments over shared byte-disjoint splits, producing `ablation_report.json` and `ablation_report.md` with separate `engineering_correctness` and `empirical_observations` blocks (`verify.py` enforces zero cross-agent proposals/reuses when `ctap_enabled=False`).
+  - Runs paired `without_ctap` (`ctap_enabled=False`) and `with_ctap` (`ctap_enabled=True`) Arm D sub-experiments over shared byte-disjoint splits with configurable `--backend {mock,pi,gemini}` and `--agent-mode {deterministic,llm}`, producing `ablation_report.json` and `ablation_report.md` with separate `engineering_correctness` and `empirical_observations` blocks (`verify.py` enforces zero cross-agent proposals/reuses when `ctap_enabled=False`, per-agent `AgentBudgetPolicy` caps, and zero `planner` LLM calls).
+- **Per-agent LLM calls (`agent_llm_calls` table & `run_result.json.agent_llm_usage`, Phase 5):**
+  - When `agent_mode="llm"`, `agent_llm_calls` records per-agent `generate` / `evaluate` calls, prompt paths (`prompts/agent_NNN_<agent>_<kind>.json`), accepted/raw token counts, and deterministic fallback reasons; `GeminiBackend` resolves keys solely from `GEMINI_API_KEY` or `.secrets/gemini_api_key.txt`.
 
 **Future only (not implemented):** symbolic execution (`angr` / `Z3` SMT constraint solving), dynamic binary instrumentation (`Frida`), persistent coverage-guided `AFL++` fuzzing daemons, arbitrary external closed-source binary intake outside configured sandbox roots, and formal equivalence proofs.

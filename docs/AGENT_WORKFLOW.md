@@ -128,13 +128,18 @@ into `impl_spec_user` on every refinement round (verified by
 Arm D (`D` / `armD` / `coordinated`, `arms._run_arm_d`) is an **exploratory**
 multi-agent arm outside the frozen confirmatory A/B/C pilot (`config/pilot.json`):
 
-1. **Five deterministic CTAP agents (`agent_runtime.py`):**
+1. **Five CTAP agents (`agent_runtime.py`, `agent_mode="deterministic" | "llm"`):**
    `AgentRegistry` registers `agt-static`, `agt-probe`, `agt-analyst`,
-   `agt-implement`, and `agt-repair`. Per step, `AgentRunner.run_step` drives
-   each active agent under `AgentBudgetPolicy` bounds to independently observe
-   `PlannerState.prompt_summary()`, draft bounded transferable actions, and
-   publish immutable `ActionInstance` objects into the run-scoped
-   `action_pool.ActionPool`.
+   `agt-implement`, and `agt-repair`. In the default `"deterministic"` mode,
+   `AgentRunner.run_step` drives each active agent deterministically with zero
+   agent LLM calls. In opt-in `"llm"` mode (`--agent-mode llm`), each agent may
+   invoke the configured backend (`GeminiBackend`, `OpenAICompatBackend`,
+   `PiBackend`, or `MockBackend`) within `AgentBudgetPolicy` call/token caps to
+   synthesize grounded `ActionInstance` hypotheses/probes and evaluate visible
+   pool instances (`evaluate_pool_instance`), falling back deterministically on
+   budget exhaustion or malformed JSON. All invocations are recorded in
+   `agent_llm_calls` (SQLite) and `run_result.json.agent_llm_usage` and checked
+   by `verify.py`.
 2. **Pool freshness, eligibility & `ctap_enabled` ablation toggle (`action_pool.py`):**
    `ActionPool.rank` enforces `MATERIAL_STATE_KEYS` /
    `material_state_fingerprint()` freshness, `legal_actions`, and

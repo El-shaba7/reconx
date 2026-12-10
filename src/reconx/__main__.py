@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -77,6 +78,8 @@ def cmd_splits(args) -> int:
 
 
 def cmd_run(args) -> int:
+    from .agent_runtime import AGENT_MODE_DETERMINISTIC, normalize_agent_mode
+    from .backend import BackendError
     cfg = load_config(args.config)
     if args.targets:
         cfg.targets = args.targets.split(",")
@@ -84,20 +87,40 @@ def cmd_run(args) -> int:
         cfg.arms = [normalize_arm(a) for a in args.arms.split(",") if a.strip()]
     if args.reps is not None:
         cfg.repetitions = args.reps
+    agent_mode = normalize_agent_mode(getattr(args, "agent_mode", AGENT_MODE_DETERMINISTIC))
+    if args.backend == "pi":
+        cfg.backend.kind = "pi"
+    elif args.backend == "gemini":
+        cfg.backend.kind = "gemini"
+        env_gemini_model = os.environ.get("RECONX_GEMINI_MODEL", "").strip()
+        if env_gemini_model:
+            cfg.backend.model = env_gemini_model
+        elif not cfg.backend.model:
+            from .backend import DEFAULT_GEMINI_MODEL
+            cfg.backend.model = DEFAULT_GEMINI_MODEL
+    elif args.backend == "mock":
+        cfg.backend.kind = "mock"
     if cfg.backend.kind != "mock" and not cfg.backend.configured:
         print("ERROR: no model endpoint configured (RECON_BASE_URL/RECON_MODEL). "
               "Refusing to substitute a mock backend for an experimental run.",
               file=sys.stderr)
         return 2
     backend = None
-    if args.backend == "pi":
-        cfg.backend.kind = "pi"
-    if args.backend == "mock" or cfg.backend.kind == "mock":
+    if cfg.backend.kind == "mock":
         from .backend import MockBackend
         backend = MockBackend()
         print("WARNING: running with the NON-EXPERIMENTAL mock backend; "
               "results are pipeline evidence only.", file=sys.stderr)
-    summary = run_experiment(cfg, _runs_root_for(args, cfg), backend=backend)
+    try:
+        summary = run_experiment(
+            cfg,
+            _runs_root_for(args, cfg),
+            backend=backend,
+            agent_mode=agent_mode,
+        )
+    except BackendError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     exp_root = Path(summary["runs_root"])
     print(json.dumps({k: v for k, v in summary.items() if k != "runs"}, indent=2))
     print(f"{summary['n_runs']} runs written to {exp_root}")
@@ -188,10 +211,14 @@ def cmd_smoke(args) -> int:
 def cmd_ablate_ctap(args) -> int:
     """Paired exploratory Arm D ablation: without CTAP vs with CTAP."""
     from .ablation import run_ctap_ablation
+    from .agent_runtime import AGENT_MODE_DETERMINISTIC, normalize_agent_mode
+    from .backend import DEFAULT_GEMINI_MODEL, BackendError
     from .verify import frozen_token_budget
-    if args.config is None and (args.backend == "mock"):
+    if args.config is None and args.backend in ("mock", "gemini", "pi"):
         cfg = smoke_config()
-        cfg.experiment_id = "ablation_smoke"
+        cfg.experiment_id = (
+            "ablation_smoke" if args.backend == "mock" else f"ablation_{args.backend}"
+        )
         frozen_tok, _ = frozen_token_budget()
         if isinstance(frozen_tok, int):
             cfg.backend.max_tokens = frozen_tok
@@ -202,8 +229,18 @@ def cmd_ablate_ctap(args) -> int:
         cfg.targets = [t.strip() for t in args.targets.split(",") if t.strip()]
     if args.reps is not None:
         cfg.repetitions = args.reps
+    agent_mode = normalize_agent_mode(
+        getattr(args, "agent_mode", AGENT_MODE_DETERMINISTIC)
+    )
     if args.backend == "pi":
         cfg.backend.kind = "pi"
+    elif args.backend == "gemini":
+        cfg.backend.kind = "gemini"
+        env_gemini_model = os.environ.get("RECONX_GEMINI_MODEL", "").strip()
+        if env_gemini_model:
+            cfg.backend.model = env_gemini_model
+        elif not cfg.backend.model or cfg.backend.model == "mock-backend-v1":
+            cfg.backend.model = DEFAULT_GEMINI_MODEL
     elif args.backend == "mock":
         cfg.backend.kind = "mock"
         if not cfg.backend.model:
@@ -222,7 +259,11 @@ def cmd_ablate_ctap(args) -> int:
             file=sys.stderr,
         )
     runs_root = _runs_root_for(args, cfg)
-    report = run_ctap_ablation(cfg, runs_root)
+    try:
+        report = run_ctap_ablation(cfg, runs_root, agent_mode=agent_mode)
+    except BackendError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     eng = report["engineering_correctness"]
     emp = report["empirical_observations"]
     ablation_dir = Path(report["ablation_root"])
@@ -250,8 +291,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--targets", default=None, help="comma-separated subset")
     p.add_argument("--arms", default=None, help="comma-separated subset, e.g. A,B,C")
     p.add_argument("--reps", type=int, default=None)
-    p.add_argument("--backend", default=None, choices=["mock", "pi"],
-                   help="force backend: mock (NON-EXPERIMENTAL) or pi (Pi CLI/Space Bunny)")
+    p.add_argument("--backend", default=None, choices=["mock", "pi", "gemini"],
+                   help="force backend: mock (NON-EXPERIMENTAL), pi, or gemini")
+    p.add_argument("--agent-mode", default="deterministic", choices=["deterministic", "llm"],
+                   help="Arm D CTAP agent policy mode (default: deterministic)")
     p.set_defaults(func=cmd_run)
     p = sub.add_parser("eval"); _add_config_arg(p); p.set_defaults(func=cmd_eval)
     p = sub.add_parser("report"); _add_config_arg(p); p.set_defaults(func=cmd_report)
@@ -264,8 +307,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--backend",
         default=None,
-        choices=["mock", "pi"],
-        help="force backend: mock (NON-EXPERIMENTAL) or pi (Pi CLI/Space Bunny)",
+        choices=["mock", "pi", "gemini"],
+        help="force backend: mock (NON-EXPERIMENTAL), pi, or gemini",
+    )
+    p.add_argument(
+        "--agent-mode",
+        default="deterministic",
+        choices=["deterministic", "llm"],
+        help="Arm D CTAP agent policy mode (default: deterministic)",
     )
     p.set_defaults(func=cmd_ablate_ctap)
 

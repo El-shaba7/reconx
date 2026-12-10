@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from . import ALL_ARMS
-from .backend import RESERVED_PAYLOAD_KEYS
+from .backend import DEFAULT_GEMINI_MODEL, RESERVED_PAYLOAD_KEYS
 
 _ARM_ALIASES: dict[str, str] = {
     "A": "A",
@@ -78,10 +78,12 @@ class BackendConfig:
 
     @property
     def configured(self) -> bool:
-        # The Pi backend uses the locally installed Pi CLI (no base URL), so a
-        # configured ``kind="pi"`` backend is always considered available at
-        # config load; the Pi binary itself is checked at call time.
-        return bool(self.kind in ("mock", "pi") or (self.base_url and self.model))
+        # The Pi backend uses the locally installed Pi CLI and Gemini resolves
+        # GEMINI_API_KEY / .secrets/gemini_api_key.txt at backend instantiation,
+        # so both are considered configured without RECON_BASE_URL.
+        return bool(
+            self.kind in ("mock", "pi", "gemini") or (self.base_url and self.model)
+        )
 
     def describe(self) -> dict[str, Any]:
         """Secret-free description for logs/reports/ledger."""
@@ -190,14 +192,19 @@ def _apply_env(backend: BackendConfig) -> None:
             raise ValueError(
                 "RECON_MAX_TOKENS must be a positive integer") from None
     # Only an unconfigured OpenAI-compatible backend degrades to mock.  The Pi
-    # backend uses the local CLI, so it must not be silently replaced.
+    # and Gemini backends resolve their own local CLI / secret sources and must
+    # not be silently replaced.
+    if backend.kind == "gemini" and not backend.model:
+        backend.model = (
+            os.environ.get("RECONX_GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
+        )
     if backend.kind == "openai_compat" and not backend.base_url:
         backend.kind = "mock"  # never configured -> only mock backend is available
 
 
 def _validate_backend(backend: BackendConfig) -> None:
     """Validate effective backend settings after file + env resolution."""
-    valid_kinds = ("mock", "openai_compat", "pi")
+    valid_kinds = ("mock", "openai_compat", "pi", "gemini")
     if backend.kind not in valid_kinds:
         raise ValueError(
             f"unknown backend.kind {backend.kind!r}; expected one of {valid_kinds}")

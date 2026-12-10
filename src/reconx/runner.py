@@ -23,7 +23,13 @@ from pathlib import Path
 from typing import Any
 
 from .arms import RunContext, run_arm
-from .backend import BackendBase, BackendError, MockBackend, OpenAICompatBackend
+from .backend import (
+    BackendBase,
+    BackendError,
+    GeminiBackend,
+    MockBackend,
+    OpenAICompatBackend,
+)
 from .config import ExperimentConfig
 from .generator import build_splits, load_splits, save_splits
 from .ledger import Ledger
@@ -80,6 +86,16 @@ def make_backend(cfg: ExperimentConfig) -> BackendBase:
             model=b.model, thinking=None,  # defaults to xhigh in PiBackend
             timeout_s=b.timeout_s,
         )
+    if b.kind == "gemini":
+        return GeminiBackend(
+            model=b.model or None,
+            api_key=b.api_key or None,
+            timeout=b.timeout_s,
+            retries=max(0, b.max_http_attempts - 1),
+            temperature=b.temperature,
+            seed=b.seed,
+            max_tokens=b.max_tokens,
+        )
     return OpenAICompatBackend(
         base_url=b.base_url, model=b.model, api_key=b.api_key or None,
         extra_headers=b.extra_headers, timeout=b.timeout_s,
@@ -100,6 +116,7 @@ def run_experiment(
     progress: bool = True,
     ctap_enabled: bool = True,
     fuzz_probes_enabled: bool = False,
+    agent_mode: str = "deterministic",
 ) -> dict[str, Any]:
     """Execute the full experiment matrix under fixed budgets."""
     runs_root = Path(runs_root or RUNS_ROOT) / cfg.experiment_id
@@ -146,6 +163,7 @@ def run_experiment(
                         provenance=provenance,
                         ctap_enabled=ctap_enabled,
                         fuzz_probes_enabled=fuzz_probes_enabled,
+                        agent_mode=agent_mode,
                     )
                     if progress:
                         print(f"[run] {run_id} ...", flush=True)

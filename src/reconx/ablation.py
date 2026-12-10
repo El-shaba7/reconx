@@ -33,7 +33,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .agent_runtime import DEFAULT_AGENT_IDS
+from .agent_runtime import (
+    AGENT_MODE_DETERMINISTIC,
+    AGENT_MODE_LLM,
+    DEFAULT_AGENT_IDS,
+    normalize_agent_mode,
+)
 from .backend import BackendBase
 from .config import ExperimentConfig
 from .evaluate import evaluate_experiment
@@ -157,17 +162,24 @@ def _collect_condition_cells(
             total_executions += len(execs)
             guard_overrides += g_over
 
+            agent_usage = res.get("agent_llm_usage") or {}
+            agent_calls = int(agent_usage.get("total_calls") or 0)
+            agent_tokens = int(agent_usage.get("total_accepted_tokens") or 0)
+
             cells[(tid, rep)] = {
                 "run_id": res["run_id"],
                 "target_id": tid,
                 "rep": rep,
                 "ctap_enabled": res.get("ctap_enabled"),
+                "agent_mode": res.get("agent_mode"),
                 "status": res.get("status"),
                 "outcome": res.get("outcome"),
                 "final_compiles": bool(res.get("final_candidate_compiles")),
                 "initial_agreement_pp": round(init_ag, 3),
                 "final_agreement_pp": round(fin_ag, 3),
                 "model_calls": int(res.get("model_calls") or 0),
+                "agent_llm_calls": agent_calls,
+                "agent_llm_tokens": agent_tokens,
                 "oracle_execs": int(res.get("oracle_execs") or 0),
                 "candidate_execs": int(res.get("candidate_execs") or 0),
                 "rounds_used": int(res.get("rounds_used") or 0),
@@ -184,11 +196,15 @@ def _collect_condition_cells(
             }
 
     n = len(cells)
+    total_agent_calls = sum(c["agent_llm_calls"] for c in cells.values())
+    total_agent_tokens = sum(c["agent_llm_tokens"] for c in cells.values())
     agg = {
         "n_cells": n,
         "mean_initial_agreement_pp": round(sum(initial_agreements) / n, 3) if n else 0.0,
         "mean_final_agreement_pp": round(sum(final_agreements) / n, 3) if n else 0.0,
         "total_model_calls": total_calls,
+        "total_agent_llm_calls": total_agent_calls,
+        "total_agent_llm_tokens": total_agent_tokens,
         "total_oracle_execs": total_oracle,
         "total_candidate_execs": total_cand,
         "total_action_instances": total_instances,
@@ -220,6 +236,7 @@ def render_ablation_markdown(report: dict[str, Any]) -> str:
         "- **Protocol Status:** Exploratory Arm D ablation (frozen pre-registered A/B/C baseline untouched)",
         f"- **Evidence Tier:** `{report['evidence_tier']}`",
         f"- **Experimental Backend:** `{report['experimental']}`",
+        f"- **Agent Policy Mode:** `{ctrl.get('agent_mode', AGENT_MODE_DETERMINISTIC)}`",
         f"- **Targets:** `{', '.join(ctrl['targets'])}` (`repetitions={ctrl['repetitions']}`)",
         f"- **Controlled Agents ({ctrl['agent_count']}):** `{', '.join(ctrl['agents'])}`",
         "",
@@ -321,8 +338,10 @@ def run_ctap_ablation(
     backend_factory: Callable[[ExperimentConfig], BackendBase] | None = None,
     ensure_built: bool = True,
     progress: bool = True,
+    agent_mode: str = AGENT_MODE_DETERMINISTIC,
 ) -> dict[str, Any]:
     """Execute paired ``without_ctap`` and ``with_ctap`` Arm D experiments and write reports."""
+    effective_agent_mode = normalize_agent_mode(agent_mode)
     base_root = Path(runs_root or RUNS_ROOT)
     ablation_id = f"{cfg.experiment_id}_ctap_ablation"
     ablation_root = base_root / ablation_id
@@ -358,6 +377,7 @@ def run_ctap_ablation(
         ensure_built=False,
         progress=progress,
         ctap_enabled=False,
+        agent_mode=effective_agent_mode,
     )
     evaluate_experiment(cfg_no, no_dir)
     build_report(cfg_no, no_dir)
@@ -371,6 +391,7 @@ def run_ctap_ablation(
         ensure_built=False,
         progress=progress,
         ctap_enabled=True,
+        agent_mode=effective_agent_mode,
     )
     evaluate_experiment(cfg_yes, yes_dir)
     build_report(cfg_yes, yes_dir)
@@ -439,19 +460,42 @@ def run_ctap_ablation(
             )
 
     is_experimental = bool(backend_no.experimental and backend_yes.experimental)
-    evidence_tier = (
-        "EXPERIMENTAL"
-        if is_experimental
-        else "NON-EXPERIMENTAL (mock backend - pipeline/invariant verification only)"
-    )
-    notice = (
-        "Experimental live-model paired observations on the configured cells. "
-        "Interpret empirical deltas solely over the evaluated targets/repetitions."
-        if is_experimental
-        else "NON-EXPERIMENTAL mock-backend execution. These figures verify pipeline "
-        "determinism, budget accounting, and CTAP isolation invariants only; they are "
-        "NOT empirical evidence of LLM reconstruction quality."
-    )
+    small_sample = len(cfg_no.targets) < 3 or cfg_no.repetitions < 3
+    if not is_experimental:
+        evidence_tier = (
+            "NON-EXPERIMENTAL (mock backend - pipeline/invariant verification only)"
+        )
+        notice = (
+            "NON-EXPERIMENTAL mock-backend execution. These figures verify pipeline "
+            "determinism, budget accounting, and CTAP isolation invariants only; they are "
+            "NOT empirical evidence of LLM reconstruction quality."
+        )
+    elif effective_agent_mode == AGENT_MODE_LLM:
+        evidence_tier = "EXPERIMENTAL (real LLM backend)"
+        caveat = (
+            f" Sample-size caveat: targets={len(cfg_no.targets)}, reps={cfg_no.repetitions} "
+            "(<3); treat as small-sample exploratory observation only."
+            if small_sample
+            else ""
+        )
+        notice = (
+            "Experimental live-model paired observations (agent_mode=llm) on the configured cells. "
+            "Interpret empirical deltas solely over the evaluated targets/repetitions."
+            + caveat
+        )
+    else:
+        evidence_tier = "EXPERIMENTAL (real LLM backend - deterministic agent policies)"
+        caveat = (
+            f" Sample-size caveat: targets={len(cfg_no.targets)}, reps={cfg_no.repetitions} "
+            "(<3); treat as small-sample exploratory observation only."
+            if small_sample
+            else ""
+        )
+        notice = (
+            "Experimental live-model paired observations (agent_mode=deterministic) on the configured cells. "
+            "Interpret empirical deltas solely over the evaluated targets/repetitions."
+            + caveat
+        )
 
     report: dict[str, Any] = {
         "schema_version": ABLATION_SCHEMA_VERSION,
@@ -466,6 +510,7 @@ def run_ctap_ablation(
         "controlled_constants": {
             "agents": list(DEFAULT_AGENT_IDS),
             "agent_count": len(DEFAULT_AGENT_IDS),
+            "agent_mode": effective_agent_mode,
             "targets": list(cfg_no.targets),
             "repetitions": int(cfg_no.repetitions),
             "generator_seed": int(cfg_no.generator_seed),

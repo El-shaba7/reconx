@@ -1315,11 +1315,19 @@ no env. `target_binaries`. `preregistration`: SHA-256 +
     `AdoptionIntent`, `AgentProposal`, `AuthorizedReuse`, and `Execution`.
     Cross-run transfer and historical performance scoring are disabled.
 - **`agent_runtime.py`:**
-  - `AgentRegistry` and `AgentRunner` running 5 deterministic agents
+  - `AgentRegistry` and `AgentRunner` running 5 agents
     (`agt-static`, `agt-probe`, `agt-analyst`, `agt-implement`, `agt-repair`)
-    under `AgentBudgetPolicy` ceilings. Supports `ctap_enabled: bool = True`
-    (`ctap_enabled=False` restricts pool ranking to `creator_agent_id == agent_id`
-    for controlled ablation).
+    under `AgentBudgetPolicy` ceilings (including `max_llm_calls_per_agent_per_step`,
+    `max_llm_calls_per_agent_per_run`, and `max_llm_tokens_per_agent_per_run`).
+    Supports `ctap_enabled: bool = True` (`ctap_enabled=False` restricts pool
+    ranking to `creator_agent_id == agent_id` for controlled ablation) and
+    opt-in `agent_mode` (`"deterministic"` default vs `"llm"`, degrading
+    gracefully to deterministic fallback on budget exhaustion or malformed JSON).
+- **`backend.py` (`GeminiBackend`, `OpenAICompatBackend`, `PiBackend`, `MockBackend`):**
+  - `GeminiBackend` (`--backend gemini`, default `gemini-2.5-flash` or
+    `RECONX_GEMINI_MODEL`) resolves its API key at runtime solely from
+    `GEMINI_API_KEY` or `.secrets/gemini_api_key.txt`, scrubs secrets from errors,
+    and reports token/call accounting in `ModelResponse`.
 - **`planner.py` (`PLANNER_VERSION="recon-planner-v1"`):**
   - `PlannerState`, `allowed_actions` (`can_probe` requires remaining
     oracle/probe budget and 0 LLM calls), centralized `planner_stop_decision`
@@ -1331,12 +1339,14 @@ no env. `target_binaries`. `preregistration`: SHA-256 +
 
 - `run_ctap_ablation` / `python -m reconx ablate-ctap`: executes paired
   `without_ctap` (`ctap_enabled=False`) and `with_ctap` (`ctap_enabled=True`)
-  Arm D experiments under identical 5-agent budgets, targets, seeds, and shared
-  byte-disjoint splits, running full `eval`, `report`, and `verify_artifacts`
-  on both conditions and emitting `ablation_report.json` + `ablation_report.md`
-  with strict separation between `engineering_correctness` and
-  `empirical_observations` (`NON-EXPERIMENTAL` mock runs validate engineering
-  invariants only, never empirical CTAP superiority).
+  Arm D experiments under identical 5-agent budgets, targets, seeds, `agent_mode`,
+  and shared byte-disjoint splits, running full `eval`, `report`, and
+  `verify_artifacts` on both conditions and emitting `ablation_report.json` +
+  `ablation_report.md` with strict separation between `engineering_correctness`
+  and `empirical_observations` (`NON-EXPERIMENTAL` mock runs validate
+  engineering invariants only; real LLM runs with `--backend gemini` or `pi`
+  and `--agent-mode llm` carry `EXPERIMENTAL (real LLM backend)` with sample-size
+  caveats when `targets < 3` or `reps < 3`).
 
 ---
 

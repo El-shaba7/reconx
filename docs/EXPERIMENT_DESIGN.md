@@ -413,10 +413,14 @@ for multi-agent coordination research:
   and streaming output caps, never accessing `targets/*.c`. Multi-candidate
   tournaments allocate `max_cand_execs` fairly across compiling entrants and
   rank by pass rate and evaluated-input parity.
-* **Controlled CTAP ablation (`ablate-ctap`):** Executes paired `without_ctap`
-  (`ctap_enabled=False`, zero cross-agent pool adoption) vs `with_ctap`
-  (`ctap_enabled=True`, shared pool adoption/reuse) runs under identical
-  5-agent budgets and shared byte-disjoint splits. Its JSON/Markdown reports
+* **Controlled CTAP ablation (`ablate-ctap`) & Phase 5 LLM agents:** Executes
+  paired `without_ctap` (`ctap_enabled=False`, zero cross-agent pool adoption)
+  vs `with_ctap` (`ctap_enabled=True`, shared pool adoption/reuse) runs under
+  identical 5-agent budgets, `agent_mode` (`"deterministic"` default or opt-in
+  `"llm"` bounded by `AgentBudgetPolicy`), and shared byte-disjoint splits.
+  `GeminiBackend` (`--backend gemini`) resolves keys strictly from
+  `GEMINI_API_KEY` or `.secrets/gemini_api_key.txt`. Its JSON/Markdown reports
   strictly separate **Engineering Correctness** (`verify_artifacts`, ledger
-  parity, invariant checks) from **Empirical Observations**, explicitly marking
-  `mock` runs as `NON-EXPERIMENTAL`.
+  parity, per-agent cap checks) from **Empirical Observations**, labeling `mock`
+  runs as `NON-EXPERIMENTAL` and real LLM runs as `EXPERIMENTAL (real LLM
+  backend)` (with small-sample caveats when `targets < 3` or `reps < 3`).

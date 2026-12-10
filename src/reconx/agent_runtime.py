@@ -32,7 +32,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+import math
+import re
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -48,6 +50,7 @@ from .action_pool import (
     SelectionContext,
     material_state_fingerprint,
 )
+from .backend import BackendBase, ModelResponse
 from .planner import (
     ACTION_IMPLEMENT_CANDIDATES,
     ACTION_INSPECT_STATIC,
@@ -55,13 +58,27 @@ from .planner import (
     ACTION_REFINE_SPEC,
     ACTION_REPAIR_COMPILE,
 )
+from .tool_agents import _is_sensitive_string
 
 AGENT_RUNTIME_VERSION = "recon-agent-runtime-v1"
+
+AGENT_MODE_DETERMINISTIC = "deterministic"
+AGENT_MODE_LLM = "llm"
+AGENT_MODES: tuple[str, ...] = (AGENT_MODE_DETERMINISTIC, AGENT_MODE_LLM)
+
+
+def normalize_agent_mode(mode: str | None) -> str:
+    cleaned = (mode or AGENT_MODE_DETERMINISTIC).strip().lower()
+    if cleaned not in AGENT_MODES:
+        raise ValueError(
+            f"unknown agent_mode {mode!r}; expected one of {AGENT_MODES}"
+        )
+    return cleaned
 
 
 @dataclass(frozen=True)
 class AgentBudgetPolicy:
-    """Explicit bounded limits for deterministic Phase 3 agent participation."""
+    """Explicit bounded limits for Phase 3–5 agent participation and opt-in LLM caps."""
 
     max_generated_per_agent_per_step: int = 1
     max_published_per_agent_per_step: int = 1
@@ -71,6 +88,9 @@ class AgentBudgetPolicy:
     max_adoptions_per_agent_per_run: int = 16
     max_instances_per_run: int = 80
     max_proposals_per_step: int = 5
+    max_llm_calls_per_agent_per_step: int = 2
+    max_llm_calls_per_agent_per_run: int = 2
+    max_llm_tokens_per_agent_per_run: int = 24576
 
     def __post_init__(self) -> None:
         for name in (
@@ -82,10 +102,28 @@ class AgentBudgetPolicy:
             "max_adoptions_per_agent_per_run",
             "max_instances_per_run",
             "max_proposals_per_step",
+            "max_llm_calls_per_agent_per_step",
+            "max_llm_calls_per_agent_per_run",
+            "max_llm_tokens_per_agent_per_run",
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer")
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "max_generated_per_agent_per_step": self.max_generated_per_agent_per_step,
+            "max_published_per_agent_per_step": self.max_published_per_agent_per_step,
+            "max_published_per_agent_per_run": self.max_published_per_agent_per_run,
+            "max_evaluations_per_agent_per_step": self.max_evaluations_per_agent_per_step,
+            "max_selected_per_agent_per_step": self.max_selected_per_agent_per_step,
+            "max_adoptions_per_agent_per_run": self.max_adoptions_per_agent_per_run,
+            "max_instances_per_run": self.max_instances_per_run,
+            "max_proposals_per_step": self.max_proposals_per_step,
+            "max_llm_calls_per_agent_per_step": self.max_llm_calls_per_agent_per_step,
+            "max_llm_calls_per_agent_per_run": self.max_llm_calls_per_agent_per_run,
+            "max_llm_tokens_per_agent_per_run": self.max_llm_tokens_per_agent_per_run,
+        }
 
 
 DEFAULT_AGENT_BUDGET_POLICY = AgentBudgetPolicy()
@@ -171,6 +209,231 @@ class AgentObservation:
     budget: BudgetContext
     recent_actions: tuple[str, ...] = ()
     recent_refs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AgentLLMCallRecord:
+    """Structured audit record for one per-agent LLM invocation."""
+
+    seq: int
+    step: int
+    agent_id: AgentId
+    call_kind: str  # "generate" | "evaluate"
+    role: str
+    messages: tuple[dict[str, str], ...]
+    response: ModelResponse
+    seed: int
+    accepted_tokens: int
+    raw_tokens: int
+    status: str
+    fallback_reason: str | None = None
+
+
+_AGENT_FENCE_RE = re.compile(
+    r"^```(?:json)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE
+)
+
+
+def _parse_agent_json(raw: str | None) -> tuple[dict[str, Any] | None, str | None]:
+    text = (raw or "").strip()
+    if not text:
+        return None, "empty_reply"
+    fenced = _AGENT_FENCE_RE.match(text)
+    if fenced:
+        text = fenced.group(1).strip()
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return None, "malformed_json"
+    if not isinstance(parsed, dict):
+        return None, "non_object_json"
+    return parsed, None
+
+
+def _sanitize_agent_text(value: Any, *, max_chars: int = 240, default: str = "") -> str:
+    if not isinstance(value, str):
+        return default
+    cleaned = " ".join(value.strip().split())[:max_chars]
+    if not cleaned or _is_sensitive_string(cleaned):
+        return default
+    return cleaned
+
+
+def _validate_probe_hex_list(raw: Any, *, max_items: int = 4, max_bytes: int = 256) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip().lower().removeprefix("0x")
+        if len(cleaned) % 2 != 0 or len(cleaned) > max_bytes * 2:
+            continue
+        try:
+            decoded = bytes.fromhex(cleaned)
+        except ValueError:
+            continue
+        norm = decoded.hex()
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def _build_agent_generate_messages(
+    obs: AgentObservation,
+    action_type: str,
+    base_definition: Mapping[str, Any],
+    evidence_context: Mapping[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    sys_msg = (
+        "You are a specialist black-box binary analysis CTAP agent. "
+        "Respond with ONE raw JSON object only (no markdown fences, no prose). "
+        "Never invent evidence IDs or mention file paths."
+    )
+    ev_ctx = dict(evidence_context or {})
+    user_payload = {
+        "agent_id": obs.agent_id,
+        "step": obs.step,
+        "action_type": action_type,
+        "base_definition": dict(base_definition),
+        "state_summary": obs.state_summary,
+        "citable_evidence_ids": list(obs.citable_evidence_ids[:12]),
+        "sanitized_evidence": ev_ctx,
+        "required_json_keys": {
+            "hypothesis": "concise grounded behavioral/structural hypothesis string",
+            "focus_evidence_ids": "subset of citable_evidence_ids",
+            "probe_k": "optional positive integer (PROBE_DYNAMIC only)",
+            "selection_reason": "optional short reason tag (PROBE_DYNAMIC only)",
+            "probe_inputs_hex": "optional list of <=4 hex byte strings (PROBE_DYNAMIC only)",
+            "tournament_k": "optional positive integer (IMPLEMENT_CANDIDATES only)",
+        },
+    }
+    return [
+        {"role": "system", "content": sys_msg},
+        {"role": "user", "content": json.dumps(user_payload, sort_keys=True)},
+    ]
+
+
+def _build_agent_evaluate_messages(
+    obs: AgentObservation,
+    eligible: Sequence[RankedCandidate],
+) -> list[dict[str, str]]:
+    sys_msg = (
+        "You are a specialist CTAP agent evaluating visible pool actions. "
+        "Respond with ONE raw JSON object only: "
+        '{"preferred_action_ref": "<action_ref>", "utility_bonus": <float -5..15>, '
+        '"rationale": "<short grounded reason>"}.'
+    )
+    visible = [
+        {
+            "action_ref": c.instance.action_ref,
+            "action_type": c.instance.action_type,
+            "creator_agent_id": c.instance.creator_agent_id,
+            "deterministic_score": c.score,
+            "cost": c.cost,
+            "relevance": c.relevance,
+            "definition": dict(c.instance.definition),
+            "hypothesis": c.instance.context.get("llm_hypothesis")
+            or c.instance.context.get("generation_note"),
+        }
+        for c in eligible[:8]
+    ]
+    user_payload = {
+        "agent_id": obs.agent_id,
+        "step": obs.step,
+        "state_summary": obs.state_summary,
+        "visible_pool_instances": visible,
+    }
+    return [
+        {"role": "system", "content": sys_msg},
+        {"role": "user", "content": json.dumps(user_payload, sort_keys=True)},
+    ]
+
+
+def evaluate_pool_instance(
+    policy: _DeterministicAgentPolicy,
+    obs: AgentObservation,
+    ranked: Sequence[RankedCandidate],
+    *,
+    llm_reply: Mapping[str, Any] | None = None,
+    fallback_reason: str | None = None,
+) -> tuple[RankedCandidate, dict[str, Any]] | None:
+    """Evaluate visible CTAP pool instances with optional LLM semantic utility scoring.
+
+    Deterministic freshness, legality, and ``ctap_enabled`` visibility filtering
+    from ``pool.rank()`` remain authoritative; ``llm_reply`` can only select and
+    score among already-eligible ``ranked`` instances, falling back cleanly to
+    ``policy.evaluate`` on any schema mismatch or fallback condition.
+    """
+    priority = {
+        action_type: idx for idx, action_type in enumerate(policy.action_priority)
+    }
+    eligible = [c for c in ranked if c.instance.action_type in priority]
+    if not eligible:
+        return None
+    if llm_reply is None:
+        det = policy.evaluate(obs, ranked)
+        if det is None:
+            return None
+        cand, criteria = det
+        enriched = {
+            **criteria,
+            "deterministic_score": cand.score,
+            "llm_utility_bonus": 0.0,
+            "evaluation_mode": (
+                "deterministic_fallback" if fallback_reason else "deterministic"
+            ),
+        }
+        if fallback_reason:
+            enriched["fallback_reason"] = fallback_reason
+        return cand, enriched
+
+    by_ref = {c.instance.action_ref: c for c in eligible}
+    pref_ref = llm_reply.get("preferred_action_ref")
+    raw_bonus = llm_reply.get("utility_bonus", 0.0)
+    if (
+        not isinstance(pref_ref, str)
+        or pref_ref not in by_ref
+        or isinstance(raw_bonus, bool)
+        or not isinstance(raw_bonus, (int, float))
+        or not math.isfinite(float(raw_bonus))
+    ):
+        return evaluate_pool_instance(
+            policy,
+            obs,
+            ranked,
+            llm_reply=None,
+            fallback_reason="invalid_evaluation_schema",
+        )
+
+    chosen = by_ref[pref_ref]
+    bonus = round(max(-5.0, min(15.0, float(raw_bonus))), 6)
+    combined_score = round(float(chosen.score) + bonus, 6)
+    llm_rationale = _sanitize_agent_text(
+        llm_reply.get("rationale"),
+        max_chars=180,
+        default="LLM semantic utility evaluation",
+    )
+    criteria = {
+        "score": combined_score,
+        "deterministic_score": chosen.score,
+        "llm_utility_bonus": bonus,
+        "cost": chosen.cost,
+        "relevance": chosen.relevance,
+        "redundant": chosen.redundant,
+        "type_priority": priority[chosen.instance.action_type],
+        "performance_status": chosen.performance_status,
+        "evaluation_mode": "llm",
+        "rationale": (
+            f"{policy.agent_id} selected {chosen.instance.action_ref} "
+            f"({chosen.instance.action_type}) via LLM pool evaluation: {llm_rationale}"
+        ),
+    }
+    return chosen, criteria
 
 
 @dataclass(frozen=True)
@@ -406,7 +669,7 @@ def default_policies() -> tuple[_DeterministicAgentPolicy, ...]:
 
 
 class AgentRunner:
-    """Runs deterministic agent policies against a CTAP pool for one step."""
+    """Runs deterministic or opt-in LLM-backed agent policies against a CTAP pool."""
 
     def __init__(
         self,
@@ -415,17 +678,342 @@ class AgentRunner:
         budget_policy: AgentBudgetPolicy | None = None,
         *,
         ctap_enabled: bool = True,
+        agent_mode: str = AGENT_MODE_DETERMINISTIC,
+        backend: BackendBase | None = None,
+        run_seed: int = 0,
+        on_llm_call: Callable[[AgentLLMCallRecord], None] | None = None,
     ) -> None:
         self.registry = registry
         self.policies = tuple(policies or default_policies())
         self.budget_policy = budget_policy or DEFAULT_AGENT_BUDGET_POLICY
         self.ctap_enabled = bool(ctap_enabled)
+        self.agent_mode = normalize_agent_mode(agent_mode)
+        self.backend = backend
+        self.run_seed = int(run_seed)
+        self.on_llm_call = on_llm_call
         known = {policy.agent_id for policy in self.policies}
         unknown = [aid for aid in known if aid not in registry.ids]
         if unknown:
             raise ValueError(f"policies reference unknown agent ids: {sorted(unknown)}")
         self._published_per_agent: dict[str, int] = {}
         self._adoptions_per_agent: dict[str, int] = {}
+        self._llm_call_seq: int = 0
+        self._llm_calls_per_agent: dict[str, int] = {aid: 0 for aid in registry.ids}
+        self._llm_calls_per_agent_step: dict[tuple[int, str], int] = {}
+        self._llm_prompt_tokens: dict[str, int] = {aid: 0 for aid in registry.ids}
+        self._llm_completion_tokens: dict[str, int] = {aid: 0 for aid in registry.ids}
+        self._llm_accepted_tokens: dict[str, int] = {aid: 0 for aid in registry.ids}
+        self._llm_raw_tokens: dict[str, int] = {aid: 0 for aid in registry.ids}
+        self._llm_fallbacks: dict[str, int] = {aid: 0 for aid in registry.ids}
+        self._llm_token_exhausted: dict[str, bool] = {
+            aid: False for aid in registry.ids
+        }
+
+    def llm_usage_summary(self) -> dict[str, Any]:
+        per_agent: dict[str, dict[str, Any]] = {}
+        for aid in self.registry.ids:
+            per_agent[aid] = {
+                "calls_used": self._llm_calls_per_agent.get(aid, 0),
+                "prompt_tokens": self._llm_prompt_tokens.get(aid, 0),
+                "completion_tokens": self._llm_completion_tokens.get(aid, 0),
+                "accepted_tokens": self._llm_accepted_tokens.get(aid, 0),
+                "raw_tokens_observed": self._llm_raw_tokens.get(aid, 0),
+                "fallbacks": self._llm_fallbacks.get(aid, 0),
+                "token_budget_exhausted": self._llm_token_exhausted.get(aid, False),
+            }
+        return {
+            "agent_mode": self.agent_mode,
+            "budget_policy": self.budget_policy.as_dict(),
+            "total_calls": sum(v["calls_used"] for v in per_agent.values()),
+            "total_prompt_tokens": sum(v["prompt_tokens"] for v in per_agent.values()),
+            "total_completion_tokens": sum(
+                v["completion_tokens"] for v in per_agent.values()
+            ),
+            "total_accepted_tokens": sum(
+                v["accepted_tokens"] for v in per_agent.values()
+            ),
+            "total_raw_tokens_observed": sum(
+                v["raw_tokens_observed"] for v in per_agent.values()
+            ),
+            "total_fallbacks": sum(v["fallbacks"] for v in per_agent.values()),
+            "per_agent": per_agent,
+        }
+
+    def _invoke_agent_llm(
+        self,
+        *,
+        step: int,
+        agent_id: AgentId,
+        call_kind: str,
+        messages: Sequence[dict[str, str]],
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        if self.agent_mode != AGENT_MODE_LLM:
+            return None, None
+        if self.backend is None:
+            self._llm_fallbacks[agent_id] = self._llm_fallbacks.get(agent_id, 0) + 1
+            return None, "no_backend_configured"
+
+        step_calls = self._llm_calls_per_agent_step.get((step, agent_id), 0)
+        run_calls = self._llm_calls_per_agent.get(agent_id, 0)
+        used_tokens = self._llm_accepted_tokens.get(agent_id, 0)
+        if (
+            step_calls >= self.budget_policy.max_llm_calls_per_agent_per_step
+            or run_calls >= self.budget_policy.max_llm_calls_per_agent_per_run
+            or self._llm_token_exhausted.get(agent_id, False)
+            or used_tokens >= self.budget_policy.max_llm_tokens_per_agent_per_run
+        ):
+            self._llm_fallbacks[agent_id] = self._llm_fallbacks.get(agent_id, 0) + 1
+            return None, "agent_budget_exhausted"
+
+        self._llm_call_seq += 1
+        seq = self._llm_call_seq
+        call_seed = self.run_seed + 10_000 + seq
+        role = f"ctap_agent:{agent_id}:{call_kind}"
+        msg_tuple = tuple({"role": str(m["role"]), "content": str(m["content"])} for m in messages)
+
+        self._llm_calls_per_agent[agent_id] = run_calls + 1
+        self._llm_calls_per_agent_step[(step, agent_id)] = step_calls + 1
+
+        try:
+            resp = self.backend.chat(msg_tuple, role=role, seed=call_seed)
+        except Exception as exc:  # noqa: BLE001 - fail-safe agent fallback
+            resp = ModelResponse(
+                text="",
+                ok=False,
+                model=getattr(self.backend, "model_id", "unknown"),
+                error=f"exception: {type(exc).__name__}",
+                usage_available=False,
+                http_attempts=1,
+            )
+
+        pt = int(resp.prompt_tokens or 0) if resp.usage_available else 0
+        ct = int(resp.completion_tokens or 0) if resp.usage_available else 0
+        raw_tok = pt + ct
+        self._llm_raw_tokens[agent_id] = self._llm_raw_tokens.get(agent_id, 0) + raw_tok
+
+        # Reject response fail-closed if accepting it would breach the per-agent
+        # token cap, keeping accepted_tokens <= max_llm_tokens_per_agent_per_run.
+        if used_tokens + raw_tok > self.budget_policy.max_llm_tokens_per_agent_per_run:
+            self._llm_token_exhausted[agent_id] = True
+            self._llm_fallbacks[agent_id] = self._llm_fallbacks.get(agent_id, 0) + 1
+            rec = AgentLLMCallRecord(
+                seq=seq,
+                step=step,
+                agent_id=agent_id,
+                call_kind=call_kind,
+                role=role,
+                messages=msg_tuple,
+                response=resp,
+                seed=call_seed,
+                accepted_tokens=0,
+                raw_tokens=raw_tok,
+                status="token_cap_fallback",
+                fallback_reason="agent_token_budget_exceeded",
+            )
+            if self.on_llm_call is not None:
+                self.on_llm_call(rec)
+            return None, "agent_token_budget_exceeded"
+
+        self._llm_prompt_tokens[agent_id] = self._llm_prompt_tokens.get(agent_id, 0) + pt
+        self._llm_completion_tokens[agent_id] = (
+            self._llm_completion_tokens.get(agent_id, 0) + ct
+        )
+        self._llm_accepted_tokens[agent_id] = used_tokens + raw_tok
+
+        if not resp.ok:
+            self._llm_fallbacks[agent_id] = self._llm_fallbacks.get(agent_id, 0) + 1
+            rec = AgentLLMCallRecord(
+                seq=seq,
+                step=step,
+                agent_id=agent_id,
+                call_kind=call_kind,
+                role=role,
+                messages=msg_tuple,
+                response=resp,
+                seed=call_seed,
+                accepted_tokens=raw_tok,
+                raw_tokens=raw_tok,
+                status="backend_error_fallback",
+                fallback_reason="backend_error",
+            )
+            if self.on_llm_call is not None:
+                self.on_llm_call(rec)
+            return None, "backend_error"
+
+        parsed, parse_err = _parse_agent_json(resp.text)
+        if parsed is None:
+            self._llm_fallbacks[agent_id] = self._llm_fallbacks.get(agent_id, 0) + 1
+            rec = AgentLLMCallRecord(
+                seq=seq,
+                step=step,
+                agent_id=agent_id,
+                call_kind=call_kind,
+                role=role,
+                messages=msg_tuple,
+                response=resp,
+                seed=call_seed,
+                accepted_tokens=raw_tok,
+                raw_tokens=raw_tok,
+                status="invalid_json_fallback",
+                fallback_reason=parse_err or "malformed_json",
+            )
+            if self.on_llm_call is not None:
+                self.on_llm_call(rec)
+            return None, parse_err or "malformed_json"
+
+        rec = AgentLLMCallRecord(
+            seq=seq,
+            step=step,
+            agent_id=agent_id,
+            call_kind=call_kind,
+            role=role,
+            messages=msg_tuple,
+            response=resp,
+            seed=call_seed,
+            accepted_tokens=raw_tok,
+            raw_tokens=raw_tok,
+            status="ok",
+            fallback_reason=None,
+        )
+        if self.on_llm_call is not None:
+            self.on_llm_call(rec)
+        return parsed, None
+
+    def _generate_for_agent(
+        self,
+        policy: _DeterministicAgentPolicy,
+        observed: AgentObservation,
+        evidence_context: Mapping[str, Any] | None,
+    ) -> tuple[GenerationEvent, ...]:
+        if self.agent_mode != AGENT_MODE_LLM:
+            return policy.generate(observed)
+
+        legal = set(observed.legal_actions)
+        base_drafts = [
+            d
+            for d in _draft_definitions(policy.agent_id, observed.state_summary)
+            if d[0] in legal
+        ]
+        if not base_drafts:
+            return ()
+
+        citable_set = set(observed.citable_evidence_ids)
+        events: list[GenerationEvent] = []
+        for action_type, base_def, base_ctx, base_note in base_drafts:
+            msgs = _build_agent_generate_messages(
+                observed, action_type, base_def, evidence_context
+            )
+            parsed, fb_reason = self._invoke_agent_llm(
+                step=observed.step,
+                agent_id=policy.agent_id,
+                call_kind="generate",
+                messages=msgs,
+            )
+            if parsed is None:
+                events.append(
+                    GenerationEvent(
+                        creator_agent_id=policy.agent_id,
+                        action_type=action_type,
+                        definition=dict(base_def),
+                        context={
+                            **base_ctx,
+                            "agent_id": policy.agent_id,
+                            "generation_note": base_note,
+                            "generation_mode": "deterministic_fallback",
+                            "fallback_reason": fb_reason or "fallback",
+                        },
+                        generated_at_step=observed.step,
+                        state_version=observed.state_version,
+                        state_fingerprint=material_state_fingerprint(
+                            observed.state_summary
+                        ),
+                        validity_policy="step_window",
+                        evidence_ids=tuple(observed.citable_evidence_ids[:2]),
+                        provenance={
+                            "version": AGENT_RUNTIME_VERSION,
+                            "step": observed.step,
+                            "mode": "deterministic_fallback",
+                        },
+                    )
+                )
+                continue
+
+            raw_focus = parsed.get("focus_evidence_ids")
+            valid_focus = (
+                [
+                    eid
+                    for eid in dict.fromkeys(raw_focus)
+                    if isinstance(eid, str) and eid in citable_set
+                ][:4]
+                if isinstance(raw_focus, list)
+                else []
+            )
+            if not valid_focus:
+                valid_focus = list(observed.citable_evidence_ids[:2])
+
+            definition = dict(base_def)
+            rich_ctx: dict[str, Any] = {
+                **base_ctx,
+                "agent_id": policy.agent_id,
+                "generation_note": base_note,
+                "generation_mode": "llm",
+            }
+            hyp = _sanitize_agent_text(
+                parsed.get("hypothesis"), max_chars=240, default=base_note
+            )
+            rich_ctx["llm_hypothesis"] = hyp
+
+            if action_type == ACTION_PROBE_DYNAMIC:
+                max_pk = int(base_def["probe_k"])
+                req_pk = parsed.get("probe_k")
+                if (
+                    isinstance(req_pk, int)
+                    and not isinstance(req_pk, bool)
+                    and req_pk >= 1
+                ):
+                    definition["probe_k"] = min(req_pk, max_pk)
+                definition["focus_evidence_ids"] = list(valid_focus[:2])
+                definition["selection_reason"] = _sanitize_agent_text(
+                    parsed.get("selection_reason"),
+                    max_chars=64,
+                    default=str(base_def["selection_reason"]),
+                )
+                probe_hex = _validate_probe_hex_list(parsed.get("probe_inputs_hex"))
+                if probe_hex:
+                    rich_ctx["llm_probe_inputs_hex"] = probe_hex
+            elif action_type == ACTION_REFINE_SPEC:
+                definition["focus_evidence_ids"] = list(valid_focus[:2])
+            elif action_type == ACTION_IMPLEMENT_CANDIDATES:
+                max_tk = int(base_def["tournament_k"])
+                req_tk = parsed.get("tournament_k")
+                if (
+                    isinstance(req_tk, int)
+                    and not isinstance(req_tk, bool)
+                    and req_tk >= 1
+                ):
+                    definition["tournament_k"] = min(req_tk, max_tk)
+
+            events.append(
+                GenerationEvent(
+                    creator_agent_id=policy.agent_id,
+                    action_type=action_type,
+                    definition=definition,
+                    context=rich_ctx,
+                    generated_at_step=observed.step,
+                    state_version=observed.state_version,
+                    state_fingerprint=material_state_fingerprint(
+                        observed.state_summary
+                    ),
+                    validity_policy="step_window",
+                    evidence_ids=tuple(valid_focus[:2]),
+                    provenance={
+                        "version": AGENT_RUNTIME_VERSION,
+                        "step": observed.step,
+                        "mode": "llm",
+                    },
+                )
+            )
+        return tuple(events)
 
     def run_step(
         self,
@@ -441,6 +1029,7 @@ class AgentRunner:
         recent_refs: Sequence[str] = (),
         step_window: int = 2,
         ctap_enabled: bool | None = None,
+        evidence_context: Mapping[str, Any] | None = None,
     ) -> Phase3StepResult:
         effective_ctap = self.ctap_enabled if ctap_enabled is None else bool(ctap_enabled)
         canonical_summary = dict(summary)
@@ -467,7 +1056,7 @@ class AgentRunner:
                 recent_refs=tuple(recent_refs),
             )
             observed = policy.observe(observation)
-            drafts = policy.generate(observed)
+            drafts = self._generate_for_agent(policy, observed, evidence_context)
             generated_this_step = 0
             published_this_step = 0
             for draft in drafts:
@@ -523,7 +1112,33 @@ class AgentRunner:
                 ranked = tuple(
                     c for c in ranked if c.instance.creator_agent_id == agent_id
                 )
-            selected = policy.evaluate(policy.observe(observation), ranked)
+            obs_eval = policy.observe(observation)
+            if self.agent_mode == AGENT_MODE_LLM:
+                priority_set = set(policy.action_priority)
+                eligible_for_eval = [
+                    c for c in ranked if c.instance.action_type in priority_set
+                ]
+                if eligible_for_eval:
+                    eval_msgs = _build_agent_evaluate_messages(
+                        obs_eval, eligible_for_eval
+                    )
+                    llm_eval, fb_reason = self._invoke_agent_llm(
+                        step=step,
+                        agent_id=agent_id,
+                        call_kind="evaluate",
+                        messages=eval_msgs,
+                    )
+                    selected = evaluate_pool_instance(
+                        policy,
+                        obs_eval,
+                        ranked,
+                        llm_reply=llm_eval,
+                        fallback_reason=fb_reason,
+                    )
+                else:
+                    selected = None
+            else:
+                selected = policy.evaluate(obs_eval, ranked)
             if selected is None:
                 continue
             if self._adoptions_per_agent.get(agent_id, 0) >= self.budget_policy.max_adoptions_per_agent_per_run:
