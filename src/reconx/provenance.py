@@ -26,7 +26,10 @@ from typing import Any
 
 from . import PROMPT_VERSION
 from .observe import EXE_SUFFIX
+from .planner import PLANNER_VERSION
 from .targets import DEFAULT_BIN_DIR, REPO_ROOT, inspect_binary
+from .tool_agents import TOOL_AGENTS_VERSION
+from .tournament import TOURNAMENT_VERSION
 
 # Directories/files whose bytes fully determine an experiment's code.
 FINGERPRINT_ROOTS = ("src", "config")
@@ -251,6 +254,11 @@ def collect(target_info: dict[str, Any] | None = None, cc: str | None = None,
     return {
         "schema": "recon-provenance-v1",
         "prompt_version": PROMPT_VERSION,
+        "multi_agent_versions": {
+            "tool_agents": TOOL_AGENTS_VERSION,
+            "planner": PLANNER_VERSION,
+            "tournament": TOURNAMENT_VERSION,
+        },
         "source_fingerprint": source_fingerprint(root),
         "git": git_state(root),
         "compiler": compiler_identity(cc),

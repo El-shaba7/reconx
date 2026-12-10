@@ -26,7 +26,29 @@ import os
 from pathlib import Path
 from typing import Any
 
+from . import ALL_ARMS
 from .backend import RESERVED_PAYLOAD_KEYS
+
+_ARM_ALIASES: dict[str, str] = {
+    "A": "A",
+    "B": "B",
+    "C": "C",
+    "D": "D",
+    "armA": "A",
+    "armB": "B",
+    "armC": "C",
+    "armD": "D",
+    "coordinated": "D",
+}
+
+
+def normalize_arm(arm: str) -> str:
+    """Resolve an arm identifier (or alias like 'armD'/'coordinated') to canonical A/B/C/D."""
+    cleaned = str(arm).strip()
+    resolved = _ARM_ALIASES.get(cleaned)
+    if resolved is None or resolved not in ALL_ARMS:
+        raise ValueError(f"unknown arm: {arm}")
+    return resolved
 
 # runaway guard only; not a provider-specific limit
 MAX_TOKENS_FLOOR = 1
@@ -216,7 +238,5 @@ def load_config(path: str | Path | None = None) -> ExperimentConfig:
     _validate_backend(cfg.backend)
     if cfg.n_heldout <= cfg.n_initial:
         raise ValueError("held-out set must be larger than the initial example set")
-    for arm in cfg.arms:
-        if arm not in ("A", "B", "C"):
-            raise ValueError(f"unknown arm: {arm}")
+    cfg.arms = [normalize_arm(arm) for arm in cfg.arms]
     return cfg

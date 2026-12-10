@@ -18,8 +18,9 @@ Secrets: the API key is never printed, never written to prompt logs (see
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
 
 import requests
 
@@ -107,6 +108,24 @@ int main(void) {
 }
 """
 
+_MOCK_C_SOURCE_BUFFERED = """\
+#include <stdio.h>
+
+int main(void) {
+    unsigned char buf[256];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), stdin)) > 0) {
+        if (fwrite(buf, 1, n, stdout) != n) {
+            return 2;
+        }
+    }
+    if (fflush(stdout) != 0) {
+        return 2;
+    }
+    return 0;
+}
+"""
+
 _MOCK_ANALYST_REPLY = """\
 ## SPEC
 The program reads all bytes from standard input and writes them unchanged
@@ -116,6 +135,83 @@ to standard output, then exits 0. (mock specification)
 {"claims": [{"text": "stdin is copied verbatim to stdout", "scope": "all inputs", "status": "Unknown", "supporting_evidence": [], "contradicting_evidence": [], "notes": "mock backend"}]}
 ```
 """
+
+
+def _extract_mock_citable_ids(user_text: str) -> list[str]:
+    if "CITABLE EVIDENCE IDS" not in user_text:
+        return []
+    after = user_text.split("CITABLE EVIDENCE IDS", 1)[1]
+    for marker in ("\nLEDGER -", "\n====="):
+        if marker in after:
+            after = after.split(marker, 1)[0]
+    ids: list[str] = []
+    for ln in after.splitlines():
+        s = ln.strip()
+        if s.startswith("- ") and not s.startswith("- (none"):
+            ids.append(s[2:].strip())
+    return ids
+
+
+def _mock_planner_reply(user_text: str) -> str:
+    import json
+
+    allowed: list[str] = []
+    if "ALLOWED_ACTIONS" in user_text:
+        block = user_text.split("ALLOWED_ACTIONS", 1)[1].split("CITABLE EVIDENCE IDS", 1)[0]
+        for ln in block.splitlines():
+            s = ln.strip()
+            if s.startswith("- "):
+                allowed.append(s[2:].strip())
+    priority = (
+        "INSPECT_STATIC",
+        "PROBE_DYNAMIC",
+        "REPAIR_COMPILE",
+        "IMPLEMENT_CANDIDATES",
+        "REFINE_SPEC",
+        "TERMINATE",
+    )
+    chosen = next((a for a in priority if a in allowed), "TERMINATE")
+    citable = _extract_mock_citable_ids(user_text)
+    tk = 2 if chosen == "IMPLEMENT_CANDIDATES" else 1
+    return json.dumps(
+        {
+            "schema_version": "recon-plan-v1",
+            "action": chosen,
+            "tournament_k": tk,
+            "rationale": f"mock coordinator selected {chosen}",
+            "focus_evidence_ids": citable[:2],
+        }
+    )
+
+
+def _mock_tool_analyst_delta(user_text: str) -> str:
+    import json
+
+    citable = _extract_mock_citable_ids(user_text)
+    if not citable or "Mock boundary note:" in user_text:
+        return json.dumps(
+            {
+                "schema_version": "recon-delta-v2",
+                "spec_delta": [],
+                "no_change": True,
+                "justification": "mock specification already incorporates tool observations",
+                "evidence_ids": citable[:1],
+            }
+        )
+    return json.dumps(
+        {
+            "schema_version": "recon-delta-v2",
+            "spec_delta": [
+                {
+                    "op": "add",
+                    "text": f"Mock boundary note: verified against {citable[0]}.",
+                }
+            ],
+            "no_change": False,
+            "justification": f"incorporated dynamic/counterexample observation {citable[0]}",
+            "evidence_ids": [citable[0]],
+        }
+    )
 
 
 class MockBackend(BackendBase):
@@ -143,13 +239,27 @@ class MockBackend(BackendBase):
     def chat(self, messages: Messages, *, role: str | None = None,
              seed: int | None = None) -> ModelResponse:
         start = time.monotonic()
-        if role == "analyst":
-            text = _MOCK_ANALYST_REPLY
+        user_text = str(messages[-1].get("content", "")) if messages else ""
+        if role == "planner":
+            text = _mock_planner_reply(user_text)
+        elif role == "analyst":
+            if (
+                "recon-delta-v2" in user_text
+                and "TOOL AGENT EVIDENCE SUMMARY:" in user_text
+            ):
+                text = _mock_tool_analyst_delta(user_text)
+            else:
+                text = _MOCK_ANALYST_REPLY
         else:
-            text = (
-                "Mock candidate implementation.\n\n"
-                f"```c\n{_MOCK_C_SOURCE}```\n"
+            c_src = (
+                _MOCK_C_SOURCE_BUFFERED
+                if (
+                    "TOURNAMENT CANDIDATE SYNTHESIS" in user_text
+                    and "strategy=defensive_boundary" in user_text
+                )
+                else _MOCK_C_SOURCE
             )
+            text = f"Mock candidate implementation.\n\n```c\n{c_src}```\n"
         return ModelResponse(
             text=text,
             ok=True,

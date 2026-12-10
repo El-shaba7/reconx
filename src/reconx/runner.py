@@ -18,7 +18,6 @@ Held-out inputs are NEVER opened by the runner; only ``evaluate`` reads them.
 from __future__ import annotations
 
 import json
-import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -26,11 +25,11 @@ from typing import Any
 from .arms import RunContext, run_arm
 from .backend import BackendBase, BackendError, MockBackend, OpenAICompatBackend
 from .config import ExperimentConfig
-from .generator import SPLIT_ORDER, build_splits, load_splits, save_splits
+from .generator import build_splits, load_splits, save_splits
 from .ledger import Ledger
 from .pi_backend import PiBackend
 from .provenance import collect as collect_provenance
-from .targets import DEFAULT_BIN_DIR, REPO_ROOT, TargetOracle, build_targets, load_oracle
+from .targets import DEFAULT_BIN_DIR, REPO_ROOT, build_targets, load_oracle
 
 RUNS_ROOT = REPO_ROOT / "runs"
 SPLITS_DIR_NAME = "splits"
@@ -183,7 +182,7 @@ def smoke_config() -> ExperimentConfig:
     cfg.n_refinement = 12
     cfg.n_heldout = 20
     cfg.repetitions = 1
-    cfg.arms = ["A", "B", "C"]
+    cfg.arms = ["A", "B", "C", "D"]
     cfg.budgets.rounds_max = 2
     cfg.budgets.counterexamples_per_round = 2
     cfg.budgets.model_calls_max_per_run = 8

@@ -23,9 +23,11 @@ import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Self
 
 from . import CLAIM_STATUSES
+from .prompts import PLANNER_ACTIONS
+from .tool_agents import TOOL_NAMES
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -142,8 +144,61 @@ CREATE TABLE IF NOT EXISTS compile_events (
     created_at  TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS tool_invocations (
+    tool_call_id TEXT PRIMARY KEY,
+    run_id       TEXT NOT NULL,
+    step         INTEGER NOT NULL,
+    round        INTEGER NOT NULL,
+    tool_name    TEXT NOT NULL,
+    status       TEXT NOT NULL,
+    oracle_execs INTEGER NOT NULL DEFAULT 0,
+    cand_execs   INTEGER NOT NULL DEFAULT 0,
+    evidence_ids TEXT NOT NULL,
+    summary_json TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS planner_decisions (
+    decision_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id          TEXT NOT NULL,
+    step            INTEGER NOT NULL,
+    round           INTEGER NOT NULL,
+    action          TEXT NOT NULL,
+    source          TEXT NOT NULL,
+    tournament_k    INTEGER NOT NULL DEFAULT 1,
+    probe_k         INTEGER NOT NULL DEFAULT 0,
+    confidence      REAL NOT NULL DEFAULT 0.0,
+    calls_remaining INTEGER NOT NULL DEFAULT 0,
+    rationale       TEXT NOT NULL,
+    evidence_ids    TEXT NOT NULL,
+    state_json      TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tournament_evaluations (
+    tournament_id   TEXT PRIMARY KEY,
+    run_id          TEXT NOT NULL,
+    step            INTEGER NOT NULL,
+    round           INTEGER NOT NULL,
+    k_candidates    INTEGER NOT NULL,
+    winner_index    INTEGER,
+    winner_strategy TEXT,
+    winner_compiles INTEGER NOT NULL DEFAULT 0,
+    winner_passes   INTEGER NOT NULL DEFAULT 0,
+    eval_inputs     INTEGER NOT NULL DEFAULT 0,
+    oracle_execs    INTEGER NOT NULL DEFAULT 0,
+    cand_execs      INTEGER NOT NULL DEFAULT 0,
+    evidence_ids    TEXT NOT NULL,
+    rankings_json   TEXT NOT NULL,
+    summary_json    TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_obs_run ON observations(run_id, test_set);
 CREATE INDEX IF NOT EXISTS idx_cex_run ON counterexamples(run_id, round);
+CREATE INDEX IF NOT EXISTS idx_tool_run ON tool_invocations(run_id, step);
+CREATE INDEX IF NOT EXISTS idx_plan_run ON planner_decisions(run_id, step);
+CREATE INDEX IF NOT EXISTS idx_tourn_run ON tournament_evaluations(run_id, round);
 """
 
 
@@ -183,7 +238,7 @@ class Ledger:
     def close(self) -> None:
         self.conn.close()
 
-    def __enter__(self) -> Ledger:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc) -> None:
@@ -242,8 +297,8 @@ class Ledger:
         return oid
 
     def observation_ids(self, run_id: str, test_sets: Sequence[str]) -> list[str]:
-        q = "SELECT obs_id FROM observations WHERE run_id=? AND test_set IN (%s) ORDER BY seq" % (
-            ",".join("?" * len(test_sets)))
+        placeholders = ",".join("?" * len(test_sets))
+        q = f"SELECT obs_id FROM observations WHERE run_id=? AND test_set IN ({placeholders}) ORDER BY seq"
         return [r["obs_id"] for r in self.conn.execute(q, (run_id, *test_sets))]
 
     def get_observation(self, obs_id: str) -> dict | None:
@@ -477,6 +532,181 @@ class Ledger:
             "previous_valid_candidate_available,diagnostic,created_at "
             "FROM compile_events WHERE run_id=? ORDER BY event_id", (run_id,))
         return [dict(r) for r in cur.fetchall()]
+
+    # ---------------------------------------------- Phase 2 multi-agent audit
+    def record_tool_invocation(
+        self,
+        *,
+        tool_call_id: str,
+        run_id: str,
+        step: int,
+        round_no: int,
+        tool_name: str,
+        status: str,
+        oracle_execs: int,
+        cand_execs: int,
+        evidence_ids: Sequence[str],
+        summary: dict[str, Any],
+    ) -> str:
+        if tool_name not in TOOL_NAMES:
+            raise LedgerInvariantError(f"unknown tool_name: {tool_name!r}")
+        if status not in ("ok", "error", "budget_capped"):
+            raise LedgerInvariantError(f"invalid tool invocation status: {status!r}")
+        ev_list = [str(e) for e in evidence_ids]
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO tool_invocations(tool_call_id,run_id,step,round,tool_name,"
+                "status,oracle_execs,cand_execs,evidence_ids,summary_json,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    tool_call_id,
+                    run_id,
+                    int(step),
+                    int(round_no),
+                    tool_name,
+                    status,
+                    int(oracle_execs),
+                    int(cand_execs),
+                    json.dumps(ev_list),
+                    json.dumps(summary, sort_keys=True),
+                    _now(),
+                ),
+            )
+        return tool_call_id
+
+    def list_tool_invocations(self, run_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM tool_invocations WHERE run_id=? ORDER BY step, tool_call_id",
+            (run_id,),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["evidence_ids"] = json.loads(d["evidence_ids"])
+            d["summary"] = json.loads(d["summary_json"])
+            out.append(d)
+        return out
+
+    def record_planner_decision(
+        self,
+        *,
+        run_id: str,
+        step: int,
+        round_no: int,
+        action: str,
+        source: str,
+        tournament_k: int,
+        probe_k: int,
+        confidence: float,
+        calls_remaining: int,
+        rationale: str,
+        evidence_ids: Sequence[str],
+        state: dict[str, Any],
+    ) -> int:
+        if action not in PLANNER_ACTIONS:
+            raise LedgerInvariantError(f"unknown planner action: {action!r}")
+        if not rationale or not str(rationale).strip():
+            raise LedgerInvariantError("planner decision requires a non-empty rationale")
+        ev_list = [str(e) for e in evidence_ids]
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO planner_decisions(run_id,step,round,action,source,"
+                "tournament_k,probe_k,confidence,calls_remaining,rationale,"
+                "evidence_ids,state_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    int(step),
+                    int(round_no),
+                    action,
+                    str(source),
+                    int(tournament_k),
+                    int(probe_k),
+                    float(confidence),
+                    int(calls_remaining),
+                    str(rationale),
+                    json.dumps(ev_list),
+                    json.dumps(state, sort_keys=True),
+                    _now(),
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_planner_decisions(self, run_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM planner_decisions WHERE run_id=? ORDER BY step, decision_id",
+            (run_id,),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["evidence_ids"] = json.loads(d["evidence_ids"])
+            d["state"] = json.loads(d["state_json"])
+            out.append(d)
+        return out
+
+    def record_tournament(
+        self,
+        *,
+        tournament_id: str,
+        run_id: str,
+        step: int,
+        round_no: int,
+        k_candidates: int,
+        winner_index: int | None,
+        winner_strategy: str | None,
+        winner_compiles: bool,
+        winner_passes: int,
+        eval_inputs: int,
+        oracle_execs: int,
+        cand_execs: int,
+        evidence_ids: Sequence[str],
+        rankings: Sequence[int],
+        summary: dict[str, Any],
+    ) -> str:
+        if k_candidates < 1:
+            raise LedgerInvariantError(f"k_candidates must be >= 1, got {k_candidates}")
+        ev_list = [str(e) for e in evidence_ids]
+        rk_list = [int(i) for i in rankings]
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO tournament_evaluations(tournament_id,run_id,step,round,"
+                "k_candidates,winner_index,winner_strategy,winner_compiles,winner_passes,"
+                "eval_inputs,oracle_execs,cand_execs,evidence_ids,rankings_json,"
+                "summary_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    tournament_id,
+                    run_id,
+                    int(step),
+                    int(round_no),
+                    int(k_candidates),
+                    winner_index,
+                    winner_strategy,
+                    int(bool(winner_compiles)),
+                    int(winner_passes),
+                    int(eval_inputs),
+                    int(oracle_execs),
+                    int(cand_execs),
+                    json.dumps(ev_list),
+                    json.dumps(rk_list),
+                    json.dumps(summary, sort_keys=True),
+                    _now(),
+                ),
+            )
+        return tournament_id
+
+    def list_tournaments(self, run_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM tournament_evaluations WHERE run_id=? ORDER BY step, tournament_id",
+            (run_id,),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["evidence_ids"] = json.loads(d["evidence_ids"])
+            d["rankings"] = json.loads(d["rankings_json"])
+            d["summary"] = json.loads(d["summary_json"])
+            out.append(d)
+        return out
 
     # ----------------------------------------------------------------- views
     def claims_view(self, run_id: str) -> list[dict]:
