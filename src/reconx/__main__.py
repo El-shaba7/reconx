@@ -9,6 +9,8 @@
     python -m reconx preflight [--config C]      read-only readiness check (no calls)
     python -m reconx smoke                       NON-EXPERIMENTAL mock pipeline run
                                                  (smoke -> eval -> report)
+    python -m reconx ablate-ctap [--config C]    paired exploratory Arm D ablation
+                                                 (without CTAP vs with CTAP)
 
 The run command refuses to start an experimental (real-model) run when no
 endpoint is configured; it never silently substitutes a mock backend.
@@ -183,6 +185,61 @@ def cmd_smoke(args) -> int:
     return 0 if ok else 1
 
 
+def cmd_ablate_ctap(args) -> int:
+    """Paired exploratory Arm D ablation: without CTAP vs with CTAP."""
+    from .ablation import run_ctap_ablation
+    from .verify import frozen_token_budget
+    if args.config is None and (args.backend == "mock"):
+        cfg = smoke_config()
+        cfg.experiment_id = "ablation_smoke"
+        frozen_tok, _ = frozen_token_budget()
+        if isinstance(frozen_tok, int):
+            cfg.backend.max_tokens = frozen_tok
+    else:
+        cfg = load_config(args.config)
+    cfg.arms = ["D"]
+    if args.targets:
+        cfg.targets = [t.strip() for t in args.targets.split(",") if t.strip()]
+    if args.reps is not None:
+        cfg.repetitions = args.reps
+    if args.backend == "pi":
+        cfg.backend.kind = "pi"
+    elif args.backend == "mock":
+        cfg.backend.kind = "mock"
+        if not cfg.backend.model:
+            cfg.backend.model = "mock-backend-v1"
+    if cfg.backend.kind != "mock" and not cfg.backend.configured:
+        print(
+            "ERROR: no model endpoint configured (RECON_BASE_URL/RECON_MODEL). "
+            "Pass --backend mock for a NON-EXPERIMENTAL offline ablation check.",
+            file=sys.stderr,
+        )
+        return 2
+    if cfg.backend.kind == "mock":
+        print(
+            "WARNING: running CTAP ablation with the NON-EXPERIMENTAL mock backend; "
+            "results verify engineering invariants only.",
+            file=sys.stderr,
+        )
+    runs_root = _runs_root_for(args, cfg)
+    report = run_ctap_ablation(cfg, runs_root)
+    eng = report["engineering_correctness"]
+    emp = report["empirical_observations"]
+    ablation_dir = Path(report["ablation_root"])
+    print(
+        f"engineering_correctness: {'OK' if eng['ok'] else 'FAILED'} "
+        f"(evidence_tier={report['evidence_tier']})"
+    )
+    print(
+        f"cross_agent_proposals: without_ctap="
+        f"{emp['conditions']['without_ctap']['cross_agent_proposals']} "
+        f"with_ctap={emp['conditions']['with_ctap']['cross_agent_proposals']}"
+    )
+    print(f"ablation JSON -> {ablation_dir / 'ablation_report.json'}")
+    print(f"ablation MD   -> {ablation_dir / 'ablation_report.md'}")
+    return 0 if eng["ok"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="reconx", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -201,6 +258,16 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("verify"); _add_config_arg(p); p.set_defaults(func=cmd_verify)
     p = sub.add_parser("preflight"); _add_config_arg(p); p.set_defaults(func=cmd_preflight)
     p = sub.add_parser("smoke"); _add_config_arg(p); p.set_defaults(func=cmd_smoke)
+    p = sub.add_parser("ablate-ctap"); _add_config_arg(p)
+    p.add_argument("--targets", default=None, help="comma-separated target subset")
+    p.add_argument("--reps", type=int, default=None, help="override repetitions")
+    p.add_argument(
+        "--backend",
+        default=None,
+        choices=["mock", "pi"],
+        help="force backend: mock (NON-EXPERIMENTAL) or pi (Pi CLI/Space Bunny)",
+    )
+    p.set_defaults(func=cmd_ablate_ctap)
 
     args = ap.parse_args(argv)
     return args.func(args)

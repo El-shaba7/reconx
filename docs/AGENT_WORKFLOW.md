@@ -1,10 +1,10 @@
 # ReconX Agent Workflow
 
-**Current implementation, not proposed frameworks.** This document maps the
-roles, messages, structured outputs, handoffs, persistence, and failure
-propagation implemented in `src/reconx/`. It cites real symbols; no
-LangChain, LangGraph, CrewAI, AutoGen, planning agent, tool-calling agent, or
-external agent runtime exists. `pyproject.toml` lists only `requests`. See
+**Current implementation, not external agent frameworks.** This document maps
+the roles, deterministic CTAP agents, messages, structured outputs, handoffs,
+persistence, and failure propagation implemented in `src/reconx/`. It cites
+real symbols; no LangChain, LangGraph, CrewAI, AutoGen, or external agent
+framework exists (`pyproject.toml` runtime dependency is `requests` only). See
 `docs/ARCHITECTURE.md` for components and `docs/DATA_FLOW.md` for artifacts
 and schemas.
 
@@ -117,18 +117,71 @@ facts; reference source; hidden tests; held-out; shell/tools; arbitrary
 repository content. The bounded verified evidence block is oracle-verified
 only. Claims are shown to Analyst, not Implementer. 
 
-**Actual current specification handoff discrepancy.** `_apply_delta_response`
-mutates `ctx.effective_spec`, and `ctx.spec_version` / `ctx.spec_sha256`
-advance. But `_c_refinement_exchange` passes its incoming `spec` argument to
-`impl_spec_user`, not `ctx.effective_spec`, and returns `spec` unchanged. 
-`run_arm` set `spec=ctx.effective_spec` at round 0; it doesn't reassign
-`spec` from `ctx.effective_spec` in refinement. Therefore, in current code,
-the refinement Implementer receives the **round-0 `spec`, not the just-
-revised `ctx.effective_spec`.** `spec_state="valid_delta_applied"` does not
-itself carry the revised text. Analyst does see `ctx.effective_spec`. This
-contradicts the simplified Analyst revises spec → Implementer handoff in
-`docs/EXPERIMENT_DESIGN.md` and the `impl_spec_user` intent; document actual
-behavior. **Round-0 handoff works; refinement revised-spec handoff doesn't.**
+**Arm C refined-spec handoff (resolved in Phase 1).** `_apply_delta_response`
+updates `ctx.effective_spec`, `ctx.spec_version`, and `ctx.spec_sha256`, and
+`_c_refinement_exchange` passes the up-to-date `ctx.effective_spec` directly
+into `impl_spec_user` on every refinement round (verified by
+`tests/test_phase1_stabilization.py`).
+
+### Arm D (exploratory) — CTAP Multi-Agent Coordination, Tool Agents & Fair Tournament
+
+Arm D (`D` / `armD` / `coordinated`, `arms._run_arm_d`) is an **exploratory**
+multi-agent arm outside the frozen confirmatory A/B/C pilot (`config/pilot.json`):
+
+1. **Five deterministic CTAP agents (`agent_runtime.py`):**
+   `AgentRegistry` registers `agt-static`, `agt-probe`, `agt-analyst`,
+   `agt-implement`, and `agt-repair`. Per step, `AgentRunner.run_step` drives
+   each active agent under `AgentBudgetPolicy` bounds to independently observe
+   `PlannerState.prompt_summary()`, draft bounded transferable actions, and
+   publish immutable `ActionInstance` objects into the run-scoped
+   `action_pool.ActionPool`.
+2. **Pool freshness, eligibility & `ctap_enabled` ablation toggle (`action_pool.py`):**
+   `ActionPool.rank` enforces `MATERIAL_STATE_KEYS` /
+   `material_state_fingerprint()` freshness, `legal_actions`, and
+   `BudgetContext` (`cand_execs_remaining >= tournament_k`,
+   `probe_k <= oracle_execs_remaining`). `TERMINATE` is never published or
+   adopted in CTAP; historical performance scoring and cross-run transfer are
+   disabled. When `ctap_enabled=True` (default), agents evaluate all eligible
+   pool instances (creating `AdoptionIntent` + `AgentProposal` with
+   `source="own"` or `"cross_agent"`). When `ctap_enabled=False` (controlled
+   ablation baseline via `ablation.run_ctap_ablation` / `reconx ablate-ctap`),
+   the exact same 5 agents and budgets run with pool visibility restricted to
+   `creator_agent_id == agent_id` (zero cross-agent adoptions/reuses).
+3. **Neutral Planner arbitration & centralized stop (`planner.py`):**
+   Phase 3 intentionally removed the Phase 2 `planner` LLM role — Arm D issues
+   **zero `planner` LLM calls**. `planner_stop_decision` evaluates hard stop
+   guards (`PlannerStopDecision`); otherwise `arbitrate_agent_proposals`
+   neutrally selects the highest-scoring valid `AgentProposal` independent of
+   agent identity, `adjudicate_planner_step` validates without silent
+   rewriting, and `ActionPool.record_authorization` emits `AuthorizedReuse`
+   prior to execution (`ActionPool.record_execution`).
+4. **Sandboxed Tool Agents & Fair Tournament (`tool_agents.py`, `tournament.py`):**
+   - `INSPECT_STATIC` invokes `inspect_static` (4 MiB `max_read_bytes` cap,
+     ELF/PE sections/entropy, refined `_is_sensitive_string` redacting
+     paths/secrets while preserving benign `/` tokens, `discover_re_tools`
+     checking local tool/Ghidra availability without integrating full Ghidra
+     decompilation into the execution loop, and optional `inspect_disassembly`
+     via `run_observed` for bounded static instruction statistics rather than
+     symbolic execution or formal equivalence).
+   - `PROBE_DYNAMIC` invokes `select_probe_inputs` (with optional deterministic
+     seeded mutation generator `generate_fuzz_probes` when
+     `fuzz_probes_enabled=True`, not coverage-guided fuzzing) and `run_probes`
+     strictly via `run_observed` (`can_probe` requires remaining oracle/probe
+     budget and zero LLM calls).
+   - `REFINE_SPEC` invokes `tool_assisted_analyst_user` (`analyst` LLM role)
+     with Phase 1 hardened JSON delta parsing (`recon-delta-v2`).
+   - `IMPLEMENT_CANDIDATES` dispatches $K$ strategy-diverse `implementer` calls
+     into `evaluate_tournament`, which allocates `max_cand_execs` via
+     equal-prefix quota (or order-independent `code_sha256` subset selection
+     when `0 < max_cand_execs < num_compiling`), records `allocation_policy`,
+     `evaluation_complete`, `unevaluated_indices`, and per-entrant
+     `evidence_strength` (`"full"` / `"partial"` / `"none"`), and ranks
+     deterministically by compilation, evaluation tier, pass rate,
+     evaluated-input parity, zero faults, source byte size, and `code_sha256`.
+   - `REPAIR_COMPILE` dispatches targeted `implementer_repair` compiler-error
+     recovery.
+   - `NON-EXPERIMENTAL` mock ablation (`reconx ablate-ctap --backend mock`)
+     validates engineering invariants only, never empirical CTAP superiority.
 
 ---
 
@@ -542,49 +595,43 @@ uses `exist_ok`, so callers must supply fresh output.
 
 ## 10. Current implementation vs future
 
-**Implemented roles/capabilities.** Runner orchestration; Analyst; 
-Specification; Implementer; Implementer-repair; Oracle; black-box C 
-reconstruction; Evidence Ledger; claims; counterexamples; structured 
-spec deltas; compilation; differential testing; evaluation; reporting; 
-verification; provenance. 
+**Implemented roles/capabilities (Phases 0–4).** Cross-platform POSIX/Windows
+`observe.run_observed` containment; Runner orchestration; frozen A/B/C arms
+(with Phase 1 unified `PROMPT_VERSION`, refined-spec propagation, hardened
+JSON delta parsing, and pure-stdlib ELF/PE `inspect_binary`); exploratory Arm D
+with 5 deterministic CTAP agents (`agent_runtime.py`), run-scoped `ActionPool`
+(`action_pool.py`), neutral deterministic Planner arbitration (`planner.py`,
+no `planner` LLM role), bounded black-box Tool Agents (`tool_agents.py`
+including `discover_re_tools`, bounded `inspect_disassembly`, and deterministic
+seeded `generate_fuzz_probes`), fair multi-candidate tournaments
+(`tournament.py`), and controlled paired CTAP ablation (`ablation.py` /
+`reconx ablate-ctap`); SQLite Evidence Ledger; held-out evaluation; ITT
+reporting; artifact verification (`verify.py`); and preflight/provenance.
 
-**Future only.** **Ghidra**, **angr**, **Z3**, **AFL++** are not 
-implemented. No Ghidra/angr/Z3 invocation, symbolic execution, solver 
-query, SMT counterexample synthesis, reverse-engineering fact extraction, 
-coverage-guided fuzzing, AFL++ harness, crash triage, ELF/PE intake, 
-Frida tracing, deterministic planning agent, or autonomous planning. 
-No LangChain/LangGraph/CrewAI. `docs/ReconX_Roles.md` marks such items 
-`proposed`. `docs/EXPERIMENT_DESIGN.md` says no formal equivalence; 
-Supported claims mean consistency with finite cited evidence. 
+**Future only.** Symbolic execution (`angr` / `Z3` SMT solving), dynamic
+instrumentation (`Frida`), persistent coverage-guided `AFL++` fuzzing daemons,
+arbitrary closed-source binary intake outside configured sandbox roots, and
+formal equivalence proofs are not implemented. Supported claims mean
+consistency with finite cited evidence, never formal proof.
 
 ---
 
-## Contradictions found (documentation vs implementation)
+## Historical audit notes & Phase 1–4 resolutions
 
-1. **Arm C refinement specification handoff.** Design says Analyst revises 
-   specification → Implementer; `ctx.effective_spec` + `spec_version` + 
-   `spec_sha256` advance after `_apply_delta_response`. But 
-   `_c_refinement_exchange` passes incoming `spec` to `impl_spec_user`, 
-   not `ctx.effective_spec`, and returns `spec` unchanged; `run_arm` 
-   doesn't reassign it from `ctx.effective_spec`. Current Implementer 
-   receives round-0 `spec`, plus `spec_state`, verified evidence, source, 
-   compiler error—not revised spec. **Verified by instrumentation.** 
-2. **README "all arms see identical rendering."** README says 20 initial 
-   examples all arms see identical rendering. Actual Arm C round-0 
-   Implementer receives Analyst-produced `## SPEC` + `impl_spec_user` 
-   + `_verified_evidence_for_c`, not `impl_initial_user`. Only A/B share 
-   byte-identical `impl_initial_user`; `docs/EXPERIMENT_DESIGN.md` says 
-   identical initial prompt for A/B. 
-3. **`docs/EXPERIMENT_DESIGN.md` observable triple vs implemented 
-   matching.** Design says `O(x)=(stdout,stderr,exit_code)` byte-exact. 
-   Verify note says timeout/output-limit flags included. Code 
-   `Observation.key`, `matches`, `differing_fields`, `diff_test`, 
-   `evaluate._compare` check `timed_out`, `output_limit` too. Timeout 
-   (124) + output-limit (126) sentinels. 
-4. **Stale `PROMPT_VERSION`.** `reconx.PROMPT_VERSION="recon-prompts-
-   v2"`, `__init__` says recorded; actual `prompts.PROMPT_VERSION=
-   "recon-prompts-v6"`, used by `arms`, `report`, `save_prompt`, 
-   `Ledger`. 
+1. **[Resolved in Phase 1] Arm C refinement specification handoff.**
+   `_c_refinement_exchange` now passes `ctx.effective_spec` to `impl_spec_user`
+   on every refinement round (`tests/test_phase1_stabilization.py`).
+2. **Initial rendering across arms.** Arms A and B share byte-identical
+   `impl_initial_user` prompts; Arm C (and exploratory Arm D) mediate initial
+   observations through the Analyst into `## SPEC` before calling the
+   Implementer.
+3. **Observable tuple & flags.** `Observation.key`, `matches`,
+   `differing_fields`, `diff_test`, and `evaluate._compare` compare byte-exact
+   `(stdout, stderr, exit_code, timed_out, output_limit)` with sentinels `124`
+   (timeout), `126` (streaming output cap), and `125` (compile failed).
+4. **[Resolved in Phase 1] Unified `PROMPT_VERSION`.** `prompts.PROMPT_VERSION`
+   is the single canonical constant re-exported by `reconx.__init__` and
+   recorded identically across prompts, ledger, provenance, and reports.
 5. **No-mock refusal contradicted.** `__main__`, README say run refuses 
    without endpoint; mock isn't silently substituted. But 
    `config._apply_env` rewrites kind `openai_compat`→`mock` when 

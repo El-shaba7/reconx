@@ -100,7 +100,13 @@ from .tool_agents import (
     run_probes,
     select_probe_inputs,
 )
-from .tournament import TournamentInfraError, evaluate_tournament, strategies_for_k
+from .tournament import (
+    EVIDENCE_NONE,
+    OUTCOME_ALL_FAILED_COMPILE,
+    TournamentInfraError,
+    evaluate_tournament,
+    strategies_for_k,
+)
 
 # result statuses; ledger statuses map: ok/candidate_broken -> completed
 RESULT_OK = "ok"
@@ -215,7 +221,9 @@ class RunContext:
     tool_invocations: list = field(default_factory=list)
     planner_decisions: list = field(default_factory=list)
     tournaments: list = field(default_factory=list)
-    # ---- Phase 3 CTAP runtime accounting (Arm D only) -------------------
+    # ---- Phase 3/4 CTAP runtime & ablation controls (Arm D only) --------
+    ctap_enabled: bool = True
+    fuzz_probes_enabled: bool = False
     action_instances: list = field(default_factory=list)
     agent_proposals: list = field(default_factory=list)
     authorized_reuses: list = field(default_factory=list)
@@ -1449,7 +1457,7 @@ def _run_arm_d(
 
     # Phase 3 CTAP runtime state: explicit agents, run-scoped pool, no LLM calls.
     agent_registry = AgentRegistry()
-    agent_runner = AgentRunner(agent_registry)
+    agent_runner = AgentRunner(agent_registry, ctap_enabled=ctx.ctap_enabled)
     ctap_pool = ActionPool(ctx.run_id, agent_registry)
     ctap_recent_refs: list[str] = []
 
@@ -1528,7 +1536,7 @@ def _run_arm_d(
             stagnant_rounds = 0
         elif ctx.spec_version > last_seen_spec_version:
             last_seen_spec_version = ctx.spec_version
-            stagnant_rounds += 1
+            stagnant_rounds = 0
         else:
             stagnant_rounds += 1
 
@@ -1578,6 +1586,7 @@ def _run_arm_d(
             action_history=tuple(action_history),
             stagnant_rounds=stagnant_rounds,
             max_rounds=int(ctx.budgets.rounds_max),
+            fuzz_probes_enabled=bool(ctx.fuzz_probes_enabled),
         )
 
         legal = allowed_actions(pstate)
@@ -1620,6 +1629,7 @@ def _run_arm_d(
                 evidence_scope=evidence_scope,
                 recent_actions=tuple(action_history),
                 recent_refs=tuple(ctap_recent_refs),
+                ctap_enabled=ctx.ctap_enabled,
             )
             known_instance_refs = {str(row.get("action_ref")) for row in ctx.action_instances}
             for instance in step_result.new_instances:
@@ -1789,6 +1799,10 @@ def _run_arm_d(
                 exclude=probed_inputs | disclosed,
                 k=decision.probe_k,
                 focus=discriminator_inputs,
+                allow_mutations=bool(ctx.fuzz_probes_enabled),
+                mutation_seeds=[c.input for c in open_pool] or list(ctx.initial),
+                step_index=step,
+                seed=ctx.seed,
             )
             rem_oracle = max(
                 0, ctx.budgets.oracle_exec_max_per_run - ctx.oracle.exec_count
@@ -2033,6 +2047,7 @@ def _run_arm_d(
                     oracle_cache=ctx.oracle_cache,
                     max_oracle_execs=rem_oracle,
                     max_cand_execs=rem_cand,
+                    selection_seed=ctx.seed,
                 )
             except TournamentInfraError as exc:
                 raise RuntimeError(str(exc)) from exc
@@ -2079,7 +2094,14 @@ def _run_arm_d(
             runner_up_diff = outcome.runner_up_diff_summary
             discriminator_inputs = outcome.discriminator_inputs
 
-            if win is not None and win.source is not None:
+            can_promote = (
+                outcome.winner_promoted
+                and not outcome.inconclusive
+                and win is not None
+                and win.source is not None
+                and outcome.winner_evidence_strength != EVIDENCE_NONE
+            )
+            if can_promote and win is not None and win.source is not None:
                 source = win.source
                 tag = "initial" if cur_rnd == 0 else "spec"
                 _save_candidate_source(ctx, source, cur_rnd, tag)
@@ -2093,17 +2115,68 @@ def _run_arm_d(
                     candidate is not None and candidate.ok
                 )
                 last_impl_user_msg = entrant_prompts[win.index]
-            else:
-                ctx.notes.append(
-                    f"round {cur_rnd}: no tournament entrant produced a C code block"
+                _record_c_compile_events(
+                    ctx, cur_rnd, candidate, previous_valid=prev_cand_ok
                 )
-                ctx.round_compiles[cur_rnd] = False
-
-            _record_c_compile_events(
-                ctx, cur_rnd, candidate, previous_valid=prev_cand_ok
-            )
-            if candidate is not None and candidate.ok:
-                _run_diff_and_analyze(cur_rnd)
+                if candidate is not None and candidate.ok:
+                    _run_diff_and_analyze(cur_rnd)
+            elif candidate is not None:
+                # An existing candidate already exists (e.g. from an earlier
+                # verified round) and this tournament was inconclusive or
+                # produced no promotable winner.  Preserve the existing active
+                # candidate and saved terminal artifact intact.
+                ctx.notes.append(
+                    f"round {cur_rnd}: tournament {outcome.outcome_status}; "
+                    "preserved existing candidate"
+                )
+                if outcome.outcome_status == OUTCOME_ALL_FAILED_COMPILE:
+                    broken_ent = next(
+                        (
+                            outcome.entrants[i]
+                            for i in outcome.rankings
+                            if outcome.entrants[i].candidate is not None
+                        ),
+                        None,
+                    )
+                    if broken_ent is not None:
+                        _record_c_compile_events(
+                            ctx, cur_rnd, broken_ent.candidate, previous_valid=prev_cand_ok
+                        )
+            elif outcome.outcome_status == OUTCOME_ALL_FAILED_COMPILE:
+                # Round 0 with no pre-existing candidate and all entrants failing
+                # compilation: record the broken draft for REPAIR_COMPILE without
+                # treating it as a tournament winner.
+                broken_ent = next(
+                    (
+                        outcome.entrants[i]
+                        for i in outcome.rankings
+                        if outcome.entrants[i].source is not None
+                    ),
+                    None,
+                )
+                if broken_ent is not None and broken_ent.source is not None:
+                    source = broken_ent.source
+                    tag = "initial" if cur_rnd == 0 else "spec"
+                    _save_candidate_source(ctx, source, cur_rnd, tag)
+                    candidate = broken_ent.candidate
+                    compile_error = broken_ent.compile_stderr or "compile failed"
+                    ctx.round_compiles[cur_rnd] = False
+                    last_impl_user_msg = entrant_prompts[broken_ent.index]
+                    _record_c_compile_events(
+                        ctx, cur_rnd, candidate, previous_valid=False
+                    )
+                else:
+                    ctx.notes.append(
+                        f"round {cur_rnd}: no tournament entrant produced a C code block"
+                    )
+                    ctx.round_compiles[cur_rnd] = False
+            else:
+                # Inconclusive tournament with no pre-existing candidate: refuse
+                # to promote any unevaluated entrant (evidence_strength == "none").
+                ctx.notes.append(
+                    f"round {cur_rnd}: tournament inconclusive "
+                    f"({outcome.outcome_status}); no unevaluated candidate promoted"
+                )
 
         elif decision.action == ACTION_REPAIR_COMPILE:
             repair_attempts_this_round += 1
@@ -2484,6 +2557,7 @@ def run_arm(ctx: RunContext) -> dict[str, Any]:
         "tool_invocations": ctx.tool_invocations,
         "planner_decisions": ctx.planner_decisions,
         "tournaments": ctx.tournaments,
+        "ctap_enabled": bool(ctx.ctap_enabled) if ctx.arm == "D" else None,
         "action_instances": ctx.action_instances,
         "agent_proposals": ctx.agent_proposals,
         "authorized_reuses": ctx.authorized_reuses,

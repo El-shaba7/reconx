@@ -6,20 +6,20 @@ Analyst → Specification → Implementer** workflow — improves held-out
 behavioral agreement of reconstructed programs compared with direct one-shot
 reimplementation.
 
-**Scope (MVP):** black-box, oracle-guided reconstruction only.
-No Ghidra, angr, Z3, AFL++, autonomous planning agents, or formal equivalence
-claims. All "Supported" claims mean *consistency with finite cited evidence*,
-never proof.
+**Scope:** black-box, sandboxed binary-only reconstruction across POSIX and
+Windows (`observe.run_observed`). All "Supported" claims mean *consistency
+with finite cited evidence*, never formal equivalence proof.
 
 ## Question and arms
 
-Given an unknown native binary `B` and only its input/output behavior:
+Given an unknown compiled native binary `B`:
 
-| Arm | Workflow | Feedback |
-|-----|----------|----------|
-| **A** (baseline) | one-shot Implementer from 20 examples | none (round-0 prompt byte-identical to B) |
-| **B** | iterative Implementer | raw counterexamples + current source |
-| **C** | Analyst → **Evidence Ledger** → Specification → Implementer | counterexamples mediated by the Analyst; the Implementer sees only spec + candidate + compiler errors |
+| Arm | Status | Workflow | Feedback & Tooling |
+|-----|--------|----------|--------------------|
+| **A** (baseline) | Frozen confirmatory (`config/pilot.json`) | one-shot Implementer from 20 examples | none (round-0 prompt byte-identical to B) |
+| **B** | Frozen confirmatory (`config/pilot.json`) | iterative Implementer | raw counterexamples + current source |
+| **C** | Frozen confirmatory (`config/pilot.json`) | Analyst → **Evidence Ledger** → Specification → Implementer | counterexamples mediated by Analyst (`ctx.effective_spec` propagated every round); Implementer sees only spec + candidate + compiler errors |
+| **D** (`armD` / `coordinated`) | **Exploratory** (opt-in; outside frozen A/B/C pilot) | 5 deterministic CTAP agents (`agent_runtime.py`) + **CTAP Action Pool** (`action_pool.py`) + neutral **Planner** arbitration (`planner.py`) + bounded **Tool Agents** (`tool_agents.py`) + fair **Candidate Tournament** (`tournament.py`) | bounded static binary/disassembly inspection, targeted + deterministic mutation dynamic probes, neutral CTAP proposal arbitration (zero `planner` LLM calls), and fair multi-candidate tournament ranking |
 
 Primary metric: **held-out exact behavioral agreement** — byte-exact equality
 of `(stdout, stderr, exit_code)` over 200 held-out inputs per target,
@@ -65,6 +65,7 @@ PYTHONPATH=src python -m reconx build                    # compile + strip the 5
 PYTHONPATH=src python -m reconx splits --config config/pilot.json
 python -m pytest tests/ -q                # unit + pipeline tests
 PYTHONPATH=src python -m reconx smoke                    # NON-EXPERIMENTAL mock pipeline check
+PYTHONPATH=src python -m reconx ablate-ctap --backend mock --targets pktdec  # paired exploratory CTAP ablation check
 ```
 
 Run with any OpenAI-compatible endpoint (local or remote) via environment
@@ -173,32 +174,45 @@ model-call failure, never a compile failure. See
 Mock-backend runs are always reported as **NON-EXPERIMENTAL** and are never
 admissible as evidence.
 
-## Current validation (local, this workspace)
+## Architecture evolution (Phases 0–4)
 
-- `python -m reconx build`: built 5 native targets (`pktdec`, `binint`, `rld`, `cksum`, `kvparse`) and stripped where available.
-- `PYTHONPATH=src python -m pytest tests/ -q`: **327 passed**.
-- `PYTHONPATH=src python -m reconx smoke --runs-root /tmp/opencode/reconx-smoke-final`: **SMOKE OK** (NON-EXPERIMENTAL mock backend; pipeline evidence only; decision `NON-EXPERIMENTAL`).
-
-These results validate the pipeline and checks in this environment. They are **not** real-model experimental evidence and do not imply confirmatory pilot results.
+- **Phase 0 — Cross-Platform Containment & Dual CI (`observe.py`, `targets.py`, `candidate.py`, `.github/workflows/ci.yml`):**
+  - POSIX process-group isolation (`rlimit` + `setsid` + `os.killpg` even after parent exit) and native Windows containment (`CREATE_SUSPENDED` Win32 Job Objects with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `STARTUPINFOEXW` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` explicit stdio handle allowlist, scoped `SetErrorMode`, and compile-time `win32_binmode` `_O_BINARY` CRT shim).
+  - Active streaming `out_cap_bytes` enforcement (exit sentinel `126`) and timeout enforcement (`124`) under sanitized `BASE_ENV`, verified on both `ubuntu-latest` and `windows-latest` CI.
+- **Phase 1 — Core Stabilization & Target Metadata (`arms.py`, `prompts.py`, `targets.py`, `provenance.py`, `preflight.py`, `verify.py`):**
+  - Unified canonical `PROMPT_VERSION` across package, prompts, ledger, and provenance; fixed multi-round Arm C refined-spec propagation (`ctx.effective_spec`); hardened `recon-delta-v2` JSON delta parsing (tolerating outer markdown fences while strictly rejecting schema/anchor/evidence violations); and added pure-stdlib `ELF` / `PE/COFF` binary metadata (`inspect_binary()`).
+- **Phase 2 — Exploratory Arm D Multi-Agent Orchestration (`tool_agents.py`, `planner.py`, `tournament.py`):**
+  - Bounded black-box Tool Agents (`static_inspector`, `dynamic_probe`, `diff_analyzer`), stateful non-linear `PlannerState` / `allowed_actions` guards, and multi-candidate `evaluate_tournament` with fair per-entrant candidate-execution quota allocation, pass-rate + evaluated-count parity ranking, and `TournamentInfraError` fail-closed isolation.
+- **Phase 3 — Cross-Agent Transferable Action Pool (`action_pool.py`, `agent_runtime.py`, `ledger.py`, `verify.py`):**
+  - Run-scoped in-memory `ActionPool` and 5 deterministic agents (`agt-static`, `agt-probe`, `agt-analyst`, `agt-implement`, `agt-repair`) governed by `AgentBudgetPolicy` and `material_state_fingerprint()` freshness checks.
+  - Strict event separation (`AdoptionIntent` → `AgentProposal` → `AuthorizedReuse` → `Execution`), centralized `PlannerStopDecision` (`TERMINATE` is never published or adopted in CTAP), neutral `arbitrate_agent_proposals()`, SQLite tables (`action_instances`, `agent_action_proposals`, `action_reuse`), and intentional removal of the `planner` LLM role (zero extra LLM calls).
+- **Phase 4 — Controlled CTAP Ablation & Bounded RE/Mutation Tooling (`ablation.py`, `tool_agents.py`, `tournament.py`, `__main__.py`):**
+  - Paired controlled CTAP ablation (`python -m reconx ablate-ctap` / `run_ctap_ablation`) running Arm D with `ctap_enabled=False` (own-instance visibility only, zero cross-agent adoptions) vs `ctap_enabled=True` (shared pool adoption/reuse) under identical 5-agent budgets and splits, writing `ablation_report.json` and `ablation_report.md` with strict separation between **Engineering Correctness** and **Empirical Observations**.
+  - Order-independent sub-quota tournament selection (`code_sha256` ordering when `0 < max_cand_execs < num_compiling`) plus explicit `allocation_policy`, `evaluation_complete`, `unevaluated_indices`, and per-entrant `evidence_strength` (`"full"` / `"partial"` / `"none"`).
+  - Bounded `STATIC_MAX_READ_BYTES` (4 MiB) binary reads, refined `_is_sensitive_string` path/secret redaction preserving benign `/` protocol tokens (`HTTP/1.1`, `a/b`, `key/val`), path-free `discover_re_tools()` capability checks (checks local `objdump`/`rizin`/`ghidra` availability without integrating full Ghidra decompilation into the execution loop), bounded `run_observed()` static instruction statistics (`inspect_disassembly()`, not symbolic execution or formal equivalence), and a deterministic seeded black-box mutation generator (`generate_fuzz_probes()`, not coverage-guided fuzzing).
 
 ## Limitations and future work
 
-- **Implemented now (MVP):** black-box oracle-guided reconstruction, deterministic splits, SQLite Evidence Ledger, Arms A/B/C, byte-exact differential testing, held-out evaluation, verification/reporting, OpenAI-compatible + Pi + mock backends.
-- **Mock-only validation observed here:** smoke pipeline only; no real-model confirmatory pilot results are included in this report.
-- **Planned future work (not implemented):** integration of real program-analysis tooling (e.g. Ghidra, angr, Z3, AFL++), richer static/dynamic analysis, and autonomous planning agents. These are future possibilities, not current features.
-- **No formal proof claim:** “Supported” means consistency with finite cited observations, never proof.
+- **Confirmatory vs exploratory boundary:** Arms A, B, and C form the frozen pre-registered confirmatory pilot (`config/pilot.json`, `docs/PREREGISTERED_PROTOCOL.json`, `docs/BC_V6_PROTOCOL_FREEZE.json`). Arm D and CTAP are **exploratory** extensions and must not be conflated with confirmatory A/B/C claims.
+- **Mock-only offline checks vs empirical claims:** `reconx smoke` and `reconx ablate-ctap --backend mock` are `NON-EXPERIMENTAL` verification checks that validate engineering invariants and isolation boundaries only — they never establish empirical model performance or CTAP superiority.
+- **External RE / symbolic / coverage tools:** `discover_re_tools()` checks local Ghidra/Rizin/objdump availability without integrating full Ghidra decompilation into the execution loop; `inspect_disassembly()` extracts bounded static instruction statistics via `objdump`/`rizin` (not symbolic execution or formal equivalence); and `generate_fuzz_probes()` is a deterministic seeded mutation generator (not coverage-guided fuzzing). Full Ghidra decompiler lifting, symbolic execution (`angr`/Z3), dynamic instrumentation (`Frida`), and coverage-guided `AFL++` fuzzing remain future work.
+- **No formal proof claim:** “Supported” means consistency with finite cited observations, never formal equivalence proof.
 
 ## Repository layout
 
 ```
-targets/            reference C sources (never shown to models)
+targets/            reference C sources (never shown to models or tool agents)
 src/reconx/         package: config, observe, targets, generator, ledger,
-                    backend, prompts, candidate, diff, arms, runner,
-                    evaluate, report, verify, preflight, __main__
-config/             pilot.json, smoke.json
-docs/               EXPERIMENT_DESIGN.md
-tests/              pytest suite (generator disjointness, ledger invariants,
-                    byte-exact diff, leakage checks, end-to-end smoke)
+                    backend, pi_backend, prompts, candidate, diff, tool_agents,
+                    planner, tournament, action_pool, agent_runtime, ablation,
+                    arms, runner, evaluate, report, verify, preflight,
+                    provenance, __main__
+config/             pilot.json (frozen A/B/C), smoke.json
+docs/               EXPERIMENT_DESIGN.md, ARCHITECTURE.md, AGENT_WORKFLOW.md,
+                    DATA_FLOW.md, PREREGISTERED_PROTOCOL.json,
+                    BC_V6_PROTOCOL_FREEZE.json
+tests/              pytest suite (cross-platform containment, Phase 1-4
+                    invariants, CTAP unit/integration/ablation, leakage & smoke)
 ```
 
 ## License

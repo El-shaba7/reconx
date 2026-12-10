@@ -98,6 +98,8 @@ def run_experiment(
     splits_dir: Path | None = None,
     ensure_built: bool = True,
     progress: bool = True,
+    ctap_enabled: bool = True,
+    fuzz_probes_enabled: bool = False,
 ) -> dict[str, Any]:
     """Execute the full experiment matrix under fixed budgets."""
     runs_root = Path(runs_root or RUNS_ROOT) / cfg.experiment_id
@@ -142,6 +144,8 @@ def run_experiment(
                         run_id=run_id, out_dir=out_dir,
                         initial=initial, refinement=refinement,
                         provenance=provenance,
+                        ctap_enabled=ctap_enabled,
+                        fuzz_probes_enabled=fuzz_probes_enabled,
                     )
                     if progress:
                         print(f"[run] {run_id} ...", flush=True)

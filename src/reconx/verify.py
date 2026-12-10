@@ -605,6 +605,24 @@ def _check_multi_agent_metadata(
         else:
             behavioral_refs.extend(ev_ids)
 
+    if arm == "D" and res.get("ctap_enabled") is False:
+        for idx, prop in enumerate(agent_proposals or []):
+            if isinstance(prop, dict) and (
+                prop.get("source") == "cross_agent"
+                or prop.get("creator_agent_id") != prop.get("agent_id")
+            ):
+                errors.append(
+                    f"{REPRO_ERROR}: cross-agent proposal recorded while ctap_enabled=False in {cell}[{idx}]"
+                )
+        for idx, reuse in enumerate(authorized_reuses or []):
+            if isinstance(reuse, dict) and (
+                reuse.get("source") == "cross_agent"
+                or reuse.get("creator_agent_id") != reuse.get("adopter_agent_id")
+            ):
+                errors.append(
+                    f"{REPRO_ERROR}: cross-agent authorized_reuse recorded while ctap_enabled=False in {cell}[{idx}]"
+                )
+
     ledger_path = runs_root / "ledger.sqlite"
     if arm == "D" and ledger_path.is_file():
         try:

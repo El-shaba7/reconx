@@ -22,6 +22,7 @@ strategy-diverse candidate implementations compete on an equal footing:
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +40,19 @@ from .tool_agents import (
 )
 
 TOURNAMENT_VERSION = "recon-tournament-v1"
+
+ALLOC_EQUAL_PREFIX = "equal_prefix_quota"
+ALLOC_HASH_SUBSET = "order_independent_hash_subset"
+ALLOC_ZERO_BUDGET = "zero_budget_unverified"
+
+EVIDENCE_FULL = "full"
+EVIDENCE_PARTIAL = "partial"
+EVIDENCE_NONE = "none"
+
+OUTCOME_VERIFIED_WINNER = "verified_winner"
+OUTCOME_INCONCLUSIVE_BUDGET = "inconclusive_insufficient_budget"
+OUTCOME_ALL_FAILED_COMPILE = "all_failed_compile"
+OUTCOME_ALL_EVALUATED_FALSIFIED = "all_evaluated_falsified"
 
 CANDIDATE_STRATEGIES = (
     "spec_strict",
@@ -63,6 +77,37 @@ def strategies_for_k(k: int) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _code_hashes(source: str | None) -> tuple[str, str]:
+    """Return ``(code_sha256, normalized_code_sha256)`` for order-independent keys."""
+    if source is None:
+        return "", ""
+    code_sha = hashlib.sha256(source.encode("utf-8")).hexdigest()
+    norm = "\n".join(ln.strip() for ln in source.splitlines() if ln.strip())
+    norm_sha = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+    return code_sha, norm_sha
+
+
+def _subset_priority_hash(
+    selection_seed: int | str,
+    tournament_id: str,
+    code_sha256: str,
+    normalized_code_sha256: str,
+) -> str:
+    """Order-independent priority digest salted by ``(selection_seed, tournament_id)``."""
+    payload = (
+        f"{selection_seed}:{tournament_id}:{code_sha256}:{normalized_code_sha256}"
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _evidence_strength(compiles: bool, evaluated_count: int, bank_size: int) -> str:
+    if not compiles or evaluated_count <= 0:
+        return EVIDENCE_NONE
+    if bank_size > 0 and evaluated_count >= bank_size:
+        return EVIDENCE_FULL
+    return EVIDENCE_PARTIAL
+
+
 @dataclass(frozen=True)
 class TournamentEntrant:
     index: int
@@ -81,20 +126,44 @@ class TournamentEntrant:
     output_limits: int
     source_bytes: int
     counterexamples: tuple[Counterexample, ...]
+    code_sha256: str = ""
+    evidence_strength: str = EVIDENCE_NONE
 
     @property
     def fault_count(self) -> int:
         return self.timeouts + self.crashes + self.output_limits
 
-    def rank_key(self) -> tuple[int, int, int, int, int, int]:
-        """Higher tuple value wins deterministically."""
+    @property
+    def evaluated_count(self) -> int:
+        return self.total_inputs
+
+    def rank_key(self) -> tuple[int, int, float, int, int, int, int, int, int, int]:
+        """Higher tuple value wins deterministically among evaluated candidates.
+
+        Entrants with ``evidence_strength == "none"`` (``total_inputs == 0``)
+        receive ``eval_tier = 0`` and are never eligible for promotion as a
+        verified tournament winner.  Distinct sources of equal size tie-break
+        order-independently by ``code_sha256`` before falling back to ``-index``
+        for byte-identical duplicates.
+        """
         effective_size = self.source_bytes if self.source is not None else 10**9
+        hash_tie = int(self.code_sha256[:15], 16) if self.code_sha256 else 10**18
+        if not self.compiles or self.total_inputs <= 0:
+            eval_tier = 0
+        elif self.pass_count > 0:
+            eval_tier = 2
+        else:
+            eval_tier = 1
         return (
             1 if self.compiles else 0,
+            eval_tier,
+            self.pass_rate,
+            self.total_inputs,
             self.pass_count,
             1 if self.fault_count == 0 else 0,
             -self.fault_count,
             -effective_size,
+            -hash_tie,
             -self.index,
         )
 
@@ -104,11 +173,14 @@ class TournamentEntrant:
             "rank": rank,
             "strategy": self.strategy,
             "has_source": self.source is not None,
+            "code_sha256": self.code_sha256 or None,
             "compiles": self.compiles,
             "compiler_exit": self.compiler_exit,
             "pass_count": self.pass_count,
             "total_inputs": self.total_inputs,
+            "evaluated_count": self.total_inputs,
             "pass_rate": self.pass_rate,
+            "evidence_strength": self.evidence_strength,
             "timeouts": self.timeouts,
             "crashes": self.crashes,
             "output_limits": self.output_limits,
@@ -137,12 +209,26 @@ class TournamentOutcome:
     runner_up_distinct_failures: tuple[Counterexample, ...]
     runner_up_diff_summary: dict[str, Any]
     discriminator_inputs: tuple[bytes, ...]
+    allocation_policy: str = ALLOC_EQUAL_PREFIX
+    evaluation_complete: bool = True
+    unevaluated_indices: tuple[int, ...] = ()
+    inconclusive: bool = False
+    outcome_status: str = OUTCOME_VERIFIED_WINNER
+    winner_promoted: bool = True
+    selection_seed: int | str = 0
 
     @property
     def winner(self) -> TournamentEntrant | None:
         if self.winner_index is None:
             return None
         return self.entrants[self.winner_index]
+
+    @property
+    def winner_evidence_strength(self) -> str:
+        win = self.winner
+        if win is None:
+            return EVIDENCE_NONE
+        return win.evidence_strength
 
     @property
     def runner_up(self) -> TournamentEntrant | None:
@@ -159,12 +245,21 @@ class TournamentOutcome:
             "step": self.step,
             "round": self.round_no,
             "k_candidates": len(self.entrants),
+            "allocation_policy": self.allocation_policy,
+            "evaluation_complete": self.evaluation_complete,
+            "unevaluated_indices": list(self.unevaluated_indices),
+            "inconclusive": self.inconclusive,
+            "outcome_status": self.outcome_status,
+            "winner_promoted": self.winner_promoted,
+            "selection_seed": self.selection_seed,
             "rankings": list(self.rankings),
             "winner_index": self.winner_index,
             "winner_strategy": win.strategy if win is not None else None,
             "winner_compiles": bool(win.compiles) if win is not None else False,
             "winner_pass_count": win.pass_count if win is not None else 0,
             "winner_pass_rate": win.pass_rate if win is not None else 0.0,
+            "winner_evaluated_count": win.evaluated_count if win is not None else 0,
+            "winner_evidence_strength": self.winner_evidence_strength,
             "runner_up_index": self.runner_up_index,
             "eval_inputs": self.eval_inputs_count,
             "oracle_execs": self.oracle_execs,
@@ -202,13 +297,14 @@ def evaluate_tournament(
     oracle: TargetOracle,
     limits: ProcessLimits,
     workdir: Path,
-    tournament_id: str,
+    tournament_id: str = "",
     step: int,
     round_no: int,
     cc: str = "gcc",
     oracle_cache: dict[bytes, Observation] | None = None,
     max_oracle_execs: int | None = None,
     max_cand_execs: int | None = None,
+    selection_seed: int | str = 0,
 ) -> TournamentOutcome:
     """Compile, evaluate via ``run_observed``, and rank $K$ candidate sources."""
     if not entrants_spec:
@@ -261,6 +357,63 @@ def evaluate_tournament(
                 oracle_execs += 1
             active_bank.append((ev_id, inp, o_obs))
 
+    # Allocate candidate execution budget fairly across all compiling entrants
+    # so Entrant 0 can never starve subsequent entrants on a tight shared cap.
+    # Under sub-quota caps (0 < max_cand_execs < num_compiling), select which
+    # compiling entrants receive 1 evaluation using an order-independent hash
+    # key (code_sha256, normalized_code_sha256, index_fallback) so permuting
+    # distinct candidate inputs never changes who gets evaluated.
+    hashes_by_idx: dict[int, tuple[str, str]] = {
+        idx: _code_hashes(src) for idx, _s, src, _cand, _a in compiled
+    }
+    compiling_indices = [
+        idx for idx, _s, _src, cand, _a in compiled if cand is not None and cand.ok
+    ]
+    num_compiling = len(compiling_indices)
+    quota_by_idx: dict[int, int] = {}
+    allocation_policy = ALLOC_EQUAL_PREFIX
+    if num_compiling > 0 and active_bank:
+        if max_cand_execs is None:
+            allocation_policy = ALLOC_EQUAL_PREFIX
+            for c_idx in compiling_indices:
+                quota_by_idx[c_idx] = len(active_bank)
+        elif max_cand_execs <= 0:
+            allocation_policy = ALLOC_ZERO_BUDGET
+            for c_idx in compiling_indices:
+                quota_by_idx[c_idx] = 0
+        else:
+            equal_quota = max_cand_execs // num_compiling
+            if equal_quota >= 1:
+                allocation_policy = ALLOC_EQUAL_PREFIX
+                per_entrant_cap = min(len(active_bank), equal_quota)
+                for c_idx in compiling_indices:
+                    quota_by_idx[c_idx] = per_entrant_cap
+            else:
+                allocation_policy = ALLOC_HASH_SUBSET
+                ordered_compiling = sorted(
+                    compiling_indices,
+                    key=lambda c_idx: (
+                        _subset_priority_hash(
+                            selection_seed,
+                            tournament_id,
+                            hashes_by_idx[c_idx][0],
+                            hashes_by_idx[c_idx][1],
+                        ),
+                        hashes_by_idx[c_idx][0],
+                        hashes_by_idx[c_idx][1],
+                        c_idx,
+                    ),
+                )
+                selected_subset = set(ordered_compiling[:max_cand_execs])
+                for c_idx in compiling_indices:
+                    quota_by_idx[c_idx] = 1 if c_idx in selected_subset else 0
+    else:
+        if max_cand_execs is not None and max_cand_execs <= 0 and num_compiling > 0:
+            allocation_policy = ALLOC_ZERO_BUDGET
+        for c_idx in compiling_indices:
+            quota_by_idx[c_idx] = 0
+
+    bank_size = len(active_bank)
     # Track per-input Observation keys across compiling entrants to detect
     # inter-candidate discriminator inputs.
     obs_keys_by_input: dict[bytes, set[tuple[Any, ...]]] = {}
@@ -268,6 +421,7 @@ def evaluate_tournament(
 
     for idx, strategy, source, cand, attempted in compiled:
         src_bytes = len(source.encode("utf-8")) if source is not None else 0
+        code_sha = hashes_by_idx[idx][0]
         if cand is None or cand.broken:
             stderr = (
                 cand.compile_stderr
@@ -285,13 +439,15 @@ def evaluate_tournament(
                     compile_stderr=stderr,
                     compiler_exit=cand.compiler_exit if cand is not None else None,
                     pass_count=0,
-                    total_inputs=len(active_bank),
+                    total_inputs=0,
                     pass_rate=0.0,
                     timeouts=0,
                     crashes=0,
                     output_limits=0,
                     source_bytes=src_bytes,
                     counterexamples=(),
+                    code_sha256=code_sha,
+                    evidence_strength=EVIDENCE_NONE,
                 )
             )
             continue
@@ -302,10 +458,9 @@ def evaluate_tournament(
         output_limits = 0
         tested = 0
         mismatches: list[Counterexample] = []
+        entrant_cap = quota_by_idx.get(idx, 0)
 
-        for ev_id, inp, o_obs in active_bank:
-            if max_cand_execs is not None and cand_execs >= max_cand_execs:
-                break
+        for ev_id, inp, o_obs in active_bank[:entrant_cap]:
             c_obs = candidate_observe(cand, inp, limits)
             cand_execs += 1
             tested += 1
@@ -338,6 +493,7 @@ def evaluate_tournament(
                 )
 
         rate = round(100.0 * passes / tested, 3) if tested > 0 else 0.0
+        strength = _evidence_strength(True, tested, bank_size)
         entrants.append(
             TournamentEntrant(
                 index=idx,
@@ -356,21 +512,75 @@ def evaluate_tournament(
                 output_limits=output_limits,
                 source_bytes=src_bytes,
                 counterexamples=tuple(mismatches),
+                code_sha256=code_sha,
+                evidence_strength=strength,
             )
         )
 
-    ranked_indices = tuple(
-        e.index for e in sorted(entrants, key=lambda e: e.rank_key(), reverse=True)
+    unevaluated_indices = tuple(
+        sorted(e.index for e in entrants if e.compiles and e.evaluated_count == 0)
     )
-    top = entrants[ranked_indices[0]]
-    winner_index = top.index if top.source is not None else None
-    runner_up_index = (
-        ranked_indices[1]
-        if len(ranked_indices) >= 2 and entrants[ranked_indices[1]].source is not None
-        else None
+    evaluation_complete = bool(
+        num_compiling > 0
+        and bank_size == len(bank)
+        and all(
+            e.evaluated_count == bank_size for e in entrants if e.compiles
+        )
     )
 
-    winner_cexs = top.counterexamples if winner_index is not None else ()
+    ranked_entrants = sorted(entrants, key=lambda e: e.rank_key(), reverse=True)
+    ranked_indices = tuple(e.index for e in ranked_entrants)
+
+    # Strict promotion policy: an entrant with evidence_strength == "none"
+    # (evaluated_count == 0) is NEVER selected or promoted as a winner.
+    evaluated_compiling = [
+        e
+        for e in ranked_entrants
+        if e.compiles and e.source is not None and e.evidence_strength != EVIDENCE_NONE
+    ]
+    if num_compiling == 0:
+        inconclusive = False
+        outcome_status = OUTCOME_ALL_FAILED_COMPILE
+        winner_promoted = False
+        winner_index = None
+    elif not evaluated_compiling:
+        inconclusive = True
+        outcome_status = OUTCOME_INCONCLUSIVE_BUDGET
+        winner_promoted = False
+        winner_index = None
+    elif any(e.pass_count > 0 for e in evaluated_compiling):
+        best = evaluated_compiling[0]
+        inconclusive = False
+        outcome_status = OUTCOME_VERIFIED_WINNER
+        winner_promoted = True
+        winner_index = best.index
+    elif unevaluated_indices:
+        # All evaluated entrants were falsified (0 passes), while at least one
+        # compiling competitor could not be evaluated due to budget exhaustion.
+        # Refuse to promote either the falsified entrant or the unevaluated one.
+        inconclusive = True
+        outcome_status = OUTCOME_INCONCLUSIVE_BUDGET
+        winner_promoted = False
+        winner_index = None
+    else:
+        # Every compiling entrant was evaluated (evidence_strength != "none")
+        # and all achieved 0 passes.
+        best = evaluated_compiling[0]
+        inconclusive = False
+        outcome_status = OUTCOME_ALL_EVALUATED_FALSIFIED
+        winner_promoted = True
+        winner_index = best.index
+
+    runner_up_index: int | None = None
+    if winner_index is not None:
+        for e in evaluated_compiling:
+            if e.index != winner_index:
+                runner_up_index = e.index
+                break
+
+    winner_cexs = (
+        entrants[winner_index].counterexamples if winner_index is not None else ()
+    )
     winner_diff = analyze_counterexamples(winner_cexs)
 
     distinct_runner_up: list[Counterexample] = []
@@ -407,4 +617,11 @@ def evaluate_tournament(
         runner_up_distinct_failures=tuple(distinct_runner_up),
         runner_up_diff_summary=runner_up_diff,
         discriminator_inputs=discriminators,
+        allocation_policy=allocation_policy,
+        evaluation_complete=evaluation_complete,
+        unevaluated_indices=unevaluated_indices,
+        inconclusive=inconclusive,
+        outcome_status=outcome_status,
+        winner_promoted=winner_promoted,
+        selection_seed=selection_seed,
     )

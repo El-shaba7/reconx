@@ -25,7 +25,10 @@ render into Analyst prompts. Raw tool output never reaches the Implementer.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
+import os
+import random
 import re
 import shutil
 import struct
@@ -54,6 +57,7 @@ TOOL_DIFF = "diff_analyzer"
 TOOL_NAMES = (TOOL_STATIC, TOOL_PROBE, TOOL_DIFF)
 
 # ---- static inspector bounds ----------------------------------------------
+STATIC_MAX_READ_BYTES = 4 * 1024 * 1024  # 4 MiB bounded binary inspection cap
 STATIC_MAX_STRINGS = 48
 STATIC_MAX_STRING_CHARS = 96
 STATIC_MAX_SECTIONS = 48
@@ -61,9 +65,14 @@ EXTERNAL_TIMEOUT_S = 5.0
 EXTERNAL_MEM_MB = 256
 EXTERNAL_OUT_CAP = 16384
 EXTERNAL_SUMMARY_CHARS = 512
+DISASM_OUT_CAP = 65536
+DISASM_MAX_CONSTANTS = 24
+DISASM_MAX_SNIPPET_LINES = 16
+DISASM_MAX_LINE_CHARS = 96
 
-# ---- dynamic probe bounds -------------------------------------------------
+# ---- dynamic probe & mutation fuzz bounds ---------------------------------
 PROBE_PREVIEW_BYTES = 64
+FUZZ_MAX_INPUT_BYTES = 4096
 
 # ---- diff analyzer --------------------------------------------------------
 FAILURE_MODES = (
@@ -89,7 +98,37 @@ _FORBIDDEN_DIRS = (
     REPO_ROOT / "runs",
 )
 _PRINTABLE_RUN = re.compile(rb"[\x20-\x7e]{4,}")
-_SOURCE_NAME_RE = re.compile(r"\.(?:c|h|cc|cpp|hpp|o|obj)\b", re.IGNORECASE)
+_SOURCE_NAME_RE = re.compile(
+    r"\.(?:c|h|cc|cpp|hpp|o|obj|pdb|py|sqlite)\b", re.IGNORECASE
+)
+_WIN_DRIVE_OR_UNC_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]|\\\\")
+_WIN_BACKSLASH_PATH_RE = re.compile(
+    r"(?:^|[\s\"'=])\\(?:Users|Windows|Program Files|Temp|tmp|targets|build|runs|\.secrets)\b"
+    r"|[A-Za-z0-9_.\-]{2,}\\[A-Za-z0-9_.\-]{2,}",
+    re.IGNORECASE,
+)
+_POSIX_FS_PATH_RE = re.compile(
+    r"(?:^|[\s\"'=])/(?:home|Users|root|tmp|var|usr|etc|opt|mnt|srv|proc|sys|dev|lib|lib64|"
+    r"nix|snap|private|Library|Volumes|workspace|app|work|build|targets|runs)(?:/|$|\b)"
+    r"|(?:^|[\s\"'=])/[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+",
+    re.IGNORECASE,
+)
+_REPO_SENSITIVE_DIR_RE = re.compile(
+    r"(?:^|[\\/\s\"'=])(?:\.secrets|\.git|\.venv|targets|build[\\/]bin|runs)(?:[\\/]|$)",
+    re.IGNORECASE,
+)
+_SECRET_TOKEN_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_\-]{8,}|ghp_[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_\-]{12,})\b"
+    r"|\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|recon_api_key|openai_api_key)\b"
+    r"|authorization\s*:\s*bearer\b"
+    r"|\bbearer\s+[A-Za-z0-9._\-]{8,}",
+    re.IGNORECASE,
+)
+_OBJDUMP_FUNC_RE = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:\s*$")
+_OBJDUMP_INSN_RE = re.compile(
+    r"^\s*([0-9a-fA-F]+):\s+([a-zA-Z][a-zA-Z0-9_.]*)(?:\s+(.*?))?\s*$"
+)
+_HEX_IMM_RE = re.compile(r"(?:\$|#|\b)0x([0-9a-fA-F]{2,16})\b")
 
 
 class ToolAccessError(PermissionError):
@@ -207,12 +246,23 @@ def section_names(data: bytes) -> list[str]:
 
 
 def _is_sensitive_string(text: str) -> bool:
+    """Return True when ``text`` looks like a target name, source/filesystem path, or secret.
+
+    Benign protocol/format tokens containing ``/`` (such as ``HTTP/1.1``,
+    ``a/b``, or ``key/val``) are preserved.
+    """
     low = text.lower()
     if any(tid in low for tid in TARGET_IDS):
         return True
-    if "/" in text or "\\" in text:
+    if "../" in text or "..\\" in text:
         return True
-    return bool(_SOURCE_NAME_RE.search(text))
+    if _SOURCE_NAME_RE.search(text):
+        return True
+    if _WIN_DRIVE_OR_UNC_RE.search(text) or _WIN_BACKSLASH_PATH_RE.search(text):
+        return True
+    if _POSIX_FS_PATH_RE.search(text) or _REPO_SENSITIVE_DIR_RE.search(text):
+        return True
+    return bool(_SECRET_TOKEN_RE.search(text))
 
 
 def extract_strings(data: bytes) -> tuple[list[str], int, int]:
@@ -285,24 +335,320 @@ def _external_probe(
     }
 
 
+def _resolve_re_tool_paths() -> dict[str, tuple[str | None, str]]:
+    """Internal helper returning (executable_path_or_None, discovery_source)."""
+    out: dict[str, tuple[str | None, str]] = {}
+
+    objdump = shutil.which("objdump")
+    out["objdump"] = (objdump, "PATH" if objdump else "missing")
+
+    rizin_env = os.environ.get("RIZIN_BIN", "").strip()
+    rizin_path: str | None = None
+    rizin_src = "missing"
+    if rizin_env:
+        cand_path = Path(rizin_env)
+        if cand_path.is_file():
+            rizin_path = str(cand_path)
+            rizin_src = "RIZIN_BIN"
+        else:
+            via_which = shutil.which(rizin_env)
+            if via_which:
+                rizin_path = via_which
+                rizin_src = "RIZIN_BIN"
+    if rizin_path is None:
+        for alias in ("rizin", "r2"):
+            found = shutil.which(alias)
+            if found:
+                rizin_path = found
+                rizin_src = "PATH"
+                break
+    out["rizin"] = (rizin_path, rizin_src)
+
+    ghidra_home = os.environ.get("GHIDRA_HOME", "").strip()
+    ghidra_path: str | None = None
+    ghidra_src = "missing"
+    if ghidra_home:
+        home_dir = Path(ghidra_home)
+        script_names = (
+            ("analyzeHeadless.bat", "analyzeHeadless")
+            if os.name == "nt"
+            else ("analyzeHeadless", "analyzeHeadless.bat")
+        )
+        for sname in script_names:
+            for candidate in (home_dir / "support" / sname, home_dir / sname):
+                if candidate.is_file():
+                    ghidra_path = str(candidate)
+                    ghidra_src = "GHIDRA_HOME"
+                    break
+            if ghidra_path is not None:
+                break
+    if ghidra_path is None:
+        for sname in (
+            ("analyzeHeadless.bat", "analyzeHeadless")
+            if os.name == "nt"
+            else ("analyzeHeadless",)
+        ):
+            found = shutil.which(sname)
+            if found:
+                ghidra_path = found
+                ghidra_src = "PATH"
+                break
+    out["ghidra"] = (ghidra_path, ghidra_src)
+    return out
+
+
+def discover_re_tools() -> dict[str, dict[str, Any]]:
+    """Discover available local reverse-engineering tools without exposing host paths."""
+    resolved = _resolve_re_tool_paths()
+    return {
+        name: {
+            "tool": "ghidra_headless" if name == "ghidra" else name,
+            "available": path is not None,
+            "source": source,
+        }
+        for name, (path, source) in resolved.items()
+    }
+
+
+def _is_branch_mnemonic(mnem: str) -> bool:
+    m = mnem.lower()
+    if m.startswith(("call", "bl")):
+        return False
+    if m.startswith("j"):
+        return True
+    if m in ("cbz", "cbnz", "tbz", "tbnz", " b", "b"):
+        return True
+    return m.startswith("b.")
+
+
+def _is_call_mnemonic(mnem: str) -> bool:
+    m = mnem.lower()
+    return m.startswith("call") or m in ("bl", "blr")
+
+
+def _is_compare_mnemonic(mnem: str) -> bool:
+    m = mnem.lower()
+    return m.startswith(("cmp", "test", "tst", "ucmp", "scmp"))
+
+
+def _sanitize_disasm_operands(operands: str, binary: Path) -> str:
+    cleaned = operands.replace(str(binary), "<binary>").replace(binary.name, "<binary>")
+    # Strip angle-bracket symbol annotations that might mention sensitive names
+    cleaned = re.sub(
+        r"<([^>]+)>",
+        lambda m: "<sym>" if _is_sensitive_string(m.group(1)) else f"<{m.group(1)}>",
+        cleaned,
+    )
+    if _is_sensitive_string(cleaned.replace("<binary>", "").replace("<sym>", "")):
+        return "<redacted>"
+    return cleaned
+
+
+def _parse_objdump_disassembly(text: str, binary: Path) -> dict[str, Any]:
+    func_count = 0
+    branch_count = 0
+    call_count = 0
+    compare_count = 0
+    constants: dict[str, None] = {}
+    snippet: list[str] = []
+
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip()
+        if not line:
+            continue
+        if _OBJDUMP_FUNC_RE.match(line):
+            func_count += 1
+            continue
+        m = _OBJDUMP_INSN_RE.match(line)
+        if not m:
+            continue
+        addr, mnem, operands_raw = m.group(1), m.group(2), (m.group(3) or "").strip()
+        is_call = _is_call_mnemonic(mnem)
+        is_branch = _is_branch_mnemonic(mnem)
+        is_cmp = _is_compare_mnemonic(mnem)
+        if is_call:
+            call_count += 1
+        elif is_branch:
+            branch_count += 1
+        if is_cmp:
+            compare_count += 1
+
+        # Extract immediate hex constants from non-branch/non-call instructions
+        # (avoids collecting PC-relative branch target addresses as data constants).
+        if not is_call and not is_branch and operands_raw and len(constants) < DISASM_MAX_CONSTANTS:
+            operand_no_sym = re.sub(r"<[^>]*>", "", operands_raw)
+            for hm in _HEX_IMM_RE.finditer(operand_no_sym):
+                val = int(hm.group(1), 16)
+                norm = f"0x{val:x}"
+                if norm not in constants and len(constants) < DISASM_MAX_CONSTANTS:
+                    constants[norm] = None
+
+        if len(snippet) < DISASM_MAX_SNIPPET_LINES:
+            safe_ops = _sanitize_disasm_operands(operands_raw, binary) if operands_raw else ""
+            rendered = f"{addr}: {mnem}" + (f" {safe_ops}" if safe_ops else "")
+            snippet.append(rendered[:DISASM_MAX_LINE_CHARS])
+
+    return {
+        "function_count": func_count,
+        "branch_count": branch_count,
+        "call_count": call_count,
+        "compare_count": compare_count,
+        "immediate_constants": list(constants),
+        "snippet": snippet,
+    }
+
+
+def _parse_rizin_aflj(text: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(text.strip() or "[]")
+    except ValueError:
+        parsed = []
+    if not isinstance(parsed, list):
+        parsed = []
+    func_count = 0
+    call_count = 0
+    branch_count = 0
+    snippet: list[str] = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        func_count += 1
+        call_count += int(item.get("outdegree") or 0)
+        branch_count += max(0, int(item.get("nbbs") or 1) - 1)
+        if len(snippet) < DISASM_MAX_SNIPPET_LINES:
+            off = int(item.get("offset") or 0)
+            size = int(item.get("size") or 0)
+            nbbs = int(item.get("nbbs") or 0)
+            snippet.append(f"0x{off:x}: func size={size} bbs={nbbs}"[:DISASM_MAX_LINE_CHARS])
+    return {
+        "function_count": func_count,
+        "branch_count": branch_count,
+        "call_count": call_count,
+        "compare_count": 0,
+        "immediate_constants": [],
+        "snippet": snippet,
+    }
+
+
+def inspect_disassembly(
+    binary: str | Path,
+    *,
+    evidence_id: str,
+    allowed_roots: Sequence[str | Path] | None = None,
+    limits: ProcessLimits | None = None,
+    prefer_rizin: bool = False,
+) -> dict[str, Any]:
+    """Bounded, path-free static disassembly feature extraction via ``run_observed``."""
+    resolved = resolve_tool_binary(binary, allowed_roots)
+    tool_paths = _resolve_re_tool_paths()
+    chosen_tool: str | None = None
+    argv: list[str] | None = None
+
+    rizin_exe = tool_paths["rizin"][0]
+    objdump_exe = tool_paths["objdump"][0]
+    if prefer_rizin and rizin_exe is not None:
+        chosen_tool = "rizin"
+        argv = [rizin_exe, "-2", "-q", "-c", "aaa; aflj", str(resolved)]
+    elif objdump_exe is not None:
+        chosen_tool = "objdump"
+        argv = [objdump_exe, "-d", "--no-show-raw-insn", str(resolved)]
+    elif rizin_exe is not None:
+        chosen_tool = "rizin"
+        argv = [rizin_exe, "-2", "-q", "-c", "aaa; aflj", str(resolved)]
+
+    if argv is None or chosen_tool is None:
+        return {
+            "evidence_id": evidence_id,
+            "available": False,
+            "tool": None,
+            "exit_code": None,
+            "timed_out": False,
+            "output_limit": False,
+            "execs": 0,
+            "function_count": 0,
+            "branch_count": 0,
+            "call_count": 0,
+            "compare_count": 0,
+            "immediate_constants": [],
+            "snippet": [],
+        }
+
+    timeout_s = (
+        min(EXTERNAL_TIMEOUT_S, limits.timeout_s)
+        if limits is not None
+        else EXTERNAL_TIMEOUT_S
+    )
+    mem_mb = min(EXTERNAL_MEM_MB, limits.mem_mb) if limits is not None else EXTERNAL_MEM_MB
+    out_cap = (
+        min(DISASM_OUT_CAP, limits.out_cap_bytes)
+        if limits is not None
+        else DISASM_OUT_CAP
+    )
+    obs = run_observed(
+        argv,
+        b"",
+        timeout_s=timeout_s,
+        mem_mb=mem_mb,
+        out_cap_bytes=out_cap,
+        env=BASE_ENV,
+    )
+    decoded = obs.stdout.decode("utf-8", "replace")
+    features = (
+        _parse_rizin_aflj(decoded)
+        if chosen_tool == "rizin"
+        else _parse_objdump_disassembly(decoded, resolved)
+    )
+    return {
+        "evidence_id": evidence_id,
+        "available": True,
+        "tool": chosen_tool,
+        "exit_code": obs.exit_code,
+        "timed_out": obs.timed_out,
+        "output_limit": obs.output_limit,
+        "execs": 1,
+        **features,
+    }
+
+
 def inspect_static(
     binary: str | Path,
     *,
     evidence_id: str,
     allowed_roots: Sequence[str | Path] | None = None,
     use_external: bool = False,
+    include_disassembly: bool = True,
     limits: ProcessLimits | None = None,
+    max_read_bytes: int = STATIC_MAX_READ_BYTES,
 ) -> dict[str, Any]:
     """Structural, path-free facts about one compiled binary."""
+    if max_read_bytes <= 0:
+        raise ValueError("max_read_bytes must be positive")
     resolved = resolve_tool_binary(binary, allowed_roots)
     meta = inspect_binary(resolved)
     try:
-        data = resolved.read_bytes()
+        with resolved.open("rb") as fh:
+            data = fh.read(max_read_bytes)
     except OSError as exc:
         data = b""
         meta = {**meta, "error": meta.get("error") or f"unreadable: {type(exc).__name__}"}
+    size_bytes = meta.get("size_bytes")
+    read_truncated = bool(isinstance(size_bytes, int) and size_bytes > len(data))
     strings, total, redacted = extract_strings(data)
+    re_caps = discover_re_tools()
     ext = _external_probe(resolved, limits=limits) if use_external else None
+    disasm = (
+        inspect_disassembly(
+            resolved,
+            evidence_id=f"{evidence_id}:disasm",
+            allowed_roots=allowed_roots,
+            limits=limits,
+        )
+        if (use_external and include_disassembly)
+        else None
+    )
+    ext_execs = (int(ext["execs"]) if ext is not None else 0) + (
+        int(disasm["execs"]) if disasm is not None else 0
+    )
     facts: dict[str, Any] = {
         "tool": TOOL_STATIC,
         "version": TOOL_AGENTS_VERSION,
@@ -310,7 +656,10 @@ def inspect_static(
         "binary_sha256": meta.get("sha256"),
         "format": meta.get("format"),
         "arch": meta.get("arch"),
-        "size_bytes": meta.get("size_bytes"),
+        "size_bytes": size_bytes,
+        "bytes_inspected": len(data),
+        "max_read_bytes": max_read_bytes,
+        "read_truncated": read_truncated,
         "stripped": meta.get("stripped"),
         "error": meta.get("error"),
         "sections": section_names(data),
@@ -318,8 +667,10 @@ def inspect_static(
         "strings": strings,
         "strings_total": total,
         "strings_redacted": redacted,
+        "re_capabilities": re_caps,
         "external": ext,
-        "external_execs": int(ext["execs"]) if ext is not None else 0,
+        "disassembly": disasm,
+        "external_execs": ext_execs,
     }
     return facts
 
@@ -365,19 +716,142 @@ class ProbeRecord:
         }
 
 
+def generate_fuzz_probes(
+    seeds: Sequence[bytes] = (),
+    *,
+    target_hint: str = "",
+    step_index: int = 0,
+    seed: int = 0,
+    k: int = 8,
+    exclude: Iterable[bytes] = (),
+    max_input_bytes: int = FUZZ_MAX_INPUT_BYTES,
+) -> list[tuple[bytes, str]]:
+    """Deterministic seeded black-box mutation fuzzer.
+
+    Produces up to ``k`` deduplicated ``(input_bytes, selection_reason)`` pairs
+    seeded solely from ``(target_hint, step_index, seed)`` and existing runtime
+    seeds/counterexamples, ready to execute strictly via ``run_probes()`` ->
+    ``observe.run_observed()``.
+    """
+    if k <= 0:
+        return []
+    cap = max(1, min(FUZZ_MAX_INPUT_BYTES, int(max_input_bytes)))
+    digest = hashlib.sha256(
+        f"reconx-fuzz-v1:{target_hint}:{step_index}:{seed}".encode()
+    ).digest()
+    rng = random.Random(int.from_bytes(digest[:8], "big"))
+
+    excluded = set(exclude)
+    base_seeds = [s[:cap] for s in dict.fromkeys(seeds) if s]
+    if not base_seeds:
+        base_seeds = [b"A", b"\x01\x02\x03\x04", b"key=val\n"]
+
+    boundary_bucket: list[tuple[bytes, str]] = [
+        (b"", "fuzz_boundary_empty"),
+        (b"\x00", "fuzz_boundary_int"),
+        (b"\xff", "fuzz_boundary_int"),
+        (b"\x7f", "fuzz_boundary_int"),
+        (b"\x80", "fuzz_boundary_int"),
+        (b"\x00\x00\x00\x00", "fuzz_boundary_int"),
+        (b"\xff\xff\xff\xff", "fuzz_boundary_int"),
+        (b"\x7f\xff\xff\xff", "fuzz_boundary_int"),
+        (b"\x80\x00\x00\x00", "fuzz_boundary_int"),
+        (b"\x00\x10A", "fuzz_length_mismatch"),
+        (b"\xff\x00AB", "fuzz_length_mismatch"),
+        (b"\x00\x00PAYLOAD", "fuzz_length_mismatch"),
+    ]
+    rng.shuffle(boundary_bucket)
+
+    length_bucket: list[tuple[bytes, str]] = []
+    for s in base_seeds[:8]:
+        if len(s) >= 2:
+            # Truncated frame & oversized length-header mutations
+            length_bucket.append((s[: max(1, len(s) // 2)], "fuzz_truncation"))
+            length_bucket.append((b"\xff" + s[1:], "fuzz_length_mismatch"))
+            length_bucket.append((b"\x7f\xff" + s[2:], "fuzz_length_mismatch"))
+            length_bucket.append((b"\x80\x00" + s[2:], "fuzz_length_mismatch"))
+            claimed = min(255, len(s) + 19)
+            length_bucket.append((bytes([claimed]) + s[1:], "fuzz_length_mismatch"))
+        length_bucket.append(((s * 4)[:cap], "fuzz_oversized_repeat"))
+    rng.shuffle(length_bucket)
+
+    delim_bucket: list[tuple[bytes, str]] = [
+        (b"=\n", "fuzz_delimiter_kv"),
+        (b"k=\n", "fuzz_delimiter_kv"),
+        (b"=v\n", "fuzz_delimiter_kv"),
+        (b"k=v\r\nk2=v2\n", "fuzz_delimiter_kv"),
+        (b"  \t k \t = \t v \t \n", "fuzz_delimiter_kv"),
+        (b"k=v\\n\\\\\\t\n", "fuzz_delimiter_kv"),
+        (b"k=v\x00trailing\n", "fuzz_delimiter_kv"),
+        (b"dup=1\ndup=2\n", "fuzz_delimiter_kv"),
+    ]
+    for s in base_seeds[:6]:
+        mid = len(s) // 2
+        for token in (b"=", b"\n", b"\r\n", b"\\", b"\x00", b"\t"):
+            delim_bucket.append(((s[:mid] + token + s[mid:])[:cap], "fuzz_delimiter_kv"))
+    rng.shuffle(delim_bucket)
+
+    bitflip_bucket: list[tuple[bytes, str]] = []
+    boundary_bytes = (0x00, 0x0A, 0x0D, 0x1A, 0x7F, 0x80, 0xFF)
+    for s in base_seeds[:8]:
+        buf = bytearray(s)
+        if not buf:
+            continue
+        for _ in range(4):
+            pos = rng.randrange(len(buf))
+            bit = 1 << rng.randrange(8)
+            mutated = bytearray(buf)
+            mutated[pos] ^= bit
+            bitflip_bucket.append((bytes(mutated), "fuzz_bit_flip"))
+
+            pos2 = rng.randrange(len(buf))
+            bval = boundary_bytes[rng.randrange(len(boundary_bytes))]
+            mutated2 = bytearray(buf)
+            mutated2[pos2] = bval
+            bitflip_bucket.append((bytes(mutated2), "fuzz_byte_boundary"))
+    rng.shuffle(bitflip_bucket)
+
+    # Interleave across all four mutation families so small k always covers
+    # bit/byte flips, boundary/length mismatches, and delimiter/KV edge cases.
+    buckets = [bitflip_bucket, length_bucket, boundary_bucket, delim_bucket]
+    chosen: list[tuple[bytes, str]] = []
+    seen = set(excluded)
+    max_len = max((len(b) for b in buckets), default=0)
+    for idx in range(max_len):
+        for bucket in buckets:
+            if idx >= len(bucket):
+                continue
+            cand, reason = bucket[idx]
+            cand = cand[:cap]
+            if cand in seen:
+                continue
+            seen.add(cand)
+            chosen.append((cand, reason))
+            if len(chosen) >= k:
+                return chosen
+    return chosen
+
+
 def select_probe_inputs(
     pool: Sequence[bytes],
     *,
     exclude: Iterable[bytes] = (),
     k: int,
     focus: Sequence[bytes] = (),
+    allow_mutations: bool = False,
+    mutation_seeds: Sequence[bytes] = (),
+    target_hint: str = "",
+    step_index: int = 0,
+    seed: int = 0,
 ) -> list[tuple[bytes, str]]:
     """Deterministic targeted probe selection from a runner-visible pool.
 
     Priority: focus inputs (e.g. tournament discriminators), shortest input,
     longest input, first input per distinct leading byte, then pool order.
-    Only inputs present in ``pool`` are ever returned, so callers that pass
-    the refinement split keep held-out isolation by construction.
+    By default (``allow_mutations=False``), only inputs present in ``pool`` are
+    ever returned, keeping held-out split isolation by construction.  When
+    ``allow_mutations=True`` and ``pool`` has fewer than ``k`` remaining
+    unprobed inputs, deterministic seeded mutation probes fill the remainder.
     """
     if k <= 0:
         return []
@@ -403,7 +877,20 @@ def select_probe_inputs(
             take(item, "distinct_leading_byte")
     for item in candidates:
         take(item, "pool_order")
-    return list(chosen.items())
+
+    result = list(chosen.items())
+    if allow_mutations and len(result) < k:
+        seed_basis = list(mutation_seeds) if mutation_seeds else list(dict.fromkeys(pool))
+        fuzzed = generate_fuzz_probes(
+            seed_basis,
+            target_hint=target_hint,
+            step_index=step_index,
+            seed=seed,
+            k=k - len(result),
+            exclude=excluded | set(chosen),
+        )
+        result.extend(fuzzed)
+    return result
 
 
 def run_probes(
