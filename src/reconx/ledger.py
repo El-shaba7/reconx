@@ -172,6 +172,10 @@ CREATE TABLE IF NOT EXISTS planner_decisions (
     rationale       TEXT NOT NULL,
     evidence_ids    TEXT NOT NULL,
     state_json      TEXT NOT NULL,
+    action_ref      TEXT,
+    proposal_id     TEXT,
+    proposal_disposition TEXT NOT NULL DEFAULT 'NO_PROPOSAL',
+    authorization_adjustments TEXT NOT NULL DEFAULT '[]',
     created_at      TEXT NOT NULL
 );
 
@@ -194,11 +198,66 @@ CREATE TABLE IF NOT EXISTS tournament_evaluations (
     created_at      TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS action_instances (
+    action_ref      TEXT PRIMARY KEY,
+    run_id          TEXT NOT NULL,
+    creator_agent_id TEXT NOT NULL,
+    action_type     TEXT NOT NULL,
+    definition_json TEXT NOT NULL,
+    context_json    TEXT NOT NULL,
+    generated_at_step INTEGER NOT NULL,
+    state_version   TEXT NOT NULL,
+    validity_policy TEXT NOT NULL,
+    parent_action_ref TEXT,
+    evidence_ids    TEXT NOT NULL,
+    provenance_json TEXT NOT NULL,
+    creator_active_at_publish INTEGER NOT NULL DEFAULT 1,
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_action_proposals (
+    proposal_id     TEXT PRIMARY KEY,
+    run_id          TEXT NOT NULL,
+    step            INTEGER NOT NULL,
+    agent_id        TEXT NOT NULL,
+    creator_agent_id TEXT NOT NULL,
+    source          TEXT NOT NULL,
+    action_ref      TEXT NOT NULL,
+    action_type     TEXT NOT NULL,
+    definition_json TEXT NOT NULL,
+    planner_payload_json TEXT NOT NULL,
+    evidence_ids    TEXT NOT NULL,
+    criteria_json   TEXT NOT NULL,
+    disposition     TEXT NOT NULL,
+    planner_decision_id INTEGER,
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS action_reuse (
+    reuse_id        TEXT PRIMARY KEY,
+    run_id          TEXT NOT NULL,
+    step            INTEGER NOT NULL,
+    proposal_id     TEXT NOT NULL,
+    action_ref      TEXT NOT NULL,
+    creator_agent_id TEXT NOT NULL,
+    adopter_agent_id TEXT NOT NULL,
+    action_type     TEXT NOT NULL,
+    planner_decision_ref TEXT,
+    planner_decision_id INTEGER,
+    executed        INTEGER NOT NULL DEFAULT 0,
+    outcome_json    TEXT NOT NULL DEFAULT '{}',
+    evidence_ids    TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_obs_run ON observations(run_id, test_set);
 CREATE INDEX IF NOT EXISTS idx_cex_run ON counterexamples(run_id, round);
 CREATE INDEX IF NOT EXISTS idx_tool_run ON tool_invocations(run_id, step);
 CREATE INDEX IF NOT EXISTS idx_plan_run ON planner_decisions(run_id, step);
 CREATE INDEX IF NOT EXISTS idx_tourn_run ON tournament_evaluations(run_id, round);
+CREATE INDEX IF NOT EXISTS idx_action_inst_run ON action_instances(run_id, generated_at_step);
+CREATE INDEX IF NOT EXISTS idx_ctap_prop_run ON agent_action_proposals(run_id, step);
+CREATE INDEX IF NOT EXISTS idx_ctap_reuse_run ON action_reuse(run_id, step);
 """
 
 
@@ -233,7 +292,23 @@ class Ledger:
         self.conn = sqlite3.connect(path)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        self._migrate_phase3_columns()
         self.conn.commit()
+
+    def _migrate_phase3_columns(self) -> None:
+        cols = {
+            str(row[1])
+            for row in self.conn.execute("PRAGMA table_info(planner_decisions)")
+        }
+        additions = {
+            "action_ref": "TEXT",
+            "proposal_id": "TEXT",
+            "proposal_disposition": "TEXT NOT NULL DEFAULT 'NO_PROPOSAL'",
+            "authorization_adjustments": "TEXT NOT NULL DEFAULT '[]'",
+        }
+        for name, decl in additions.items():
+            if name not in cols:
+                self.conn.execute(f"ALTER TABLE planner_decisions ADD COLUMN {name} {decl}")
 
     def close(self) -> None:
         self.conn.close()
@@ -602,6 +677,10 @@ class Ledger:
         rationale: str,
         evidence_ids: Sequence[str],
         state: dict[str, Any],
+        action_ref: str | None = None,
+        proposal_id: str | None = None,
+        proposal_disposition: str = "NO_PROPOSAL",
+        authorization_adjustments: Sequence[str] = (),
     ) -> int:
         if action not in PLANNER_ACTIONS:
             raise LedgerInvariantError(f"unknown planner action: {action!r}")
@@ -612,7 +691,8 @@ class Ledger:
             cur = self.conn.execute(
                 "INSERT INTO planner_decisions(run_id,step,round,action,source,"
                 "tournament_k,probe_k,confidence,calls_remaining,rationale,"
-                "evidence_ids,state_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "evidence_ids,state_json,action_ref,proposal_id,proposal_disposition,"
+                "authorization_adjustments,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     run_id,
                     int(step),
@@ -626,6 +706,10 @@ class Ledger:
                     str(rationale),
                     json.dumps(ev_list),
                     json.dumps(state, sort_keys=True),
+                    action_ref,
+                    proposal_id,
+                    str(proposal_disposition),
+                    json.dumps(list(authorization_adjustments)),
                     _now(),
                 ),
             )
@@ -641,6 +725,207 @@ class Ledger:
             d = dict(r)
             d["evidence_ids"] = json.loads(d["evidence_ids"])
             d["state"] = json.loads(d["state_json"])
+            d["authorization_adjustments"] = json.loads(
+                d.get("authorization_adjustments") or "[]"
+            )
+            out.append(d)
+        return out
+
+    # ----------------------------------- Phase 3 CTAP runtime persistence
+    def record_action_instance(self, instance: Any) -> str:
+        action_ref = str(instance.action_ref)
+        if str(instance.action_type) == "TERMINATE":
+            raise LedgerInvariantError("TERMINATE is not a transferable CTAP action")
+        if str(instance.action_type) not in PLANNER_ACTIONS:
+            raise LedgerInvariantError(f"unknown CTAP action_type: {instance.action_type!r}")
+        existing = self.conn.execute(
+            "SELECT action_ref FROM action_instances WHERE action_ref=?", (action_ref,)
+        ).fetchone()
+        if existing is not None:
+            return action_ref
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO action_instances(action_ref,run_id,creator_agent_id,action_type,"
+                "definition_json,context_json,generated_at_step,state_version,validity_policy,"
+                "parent_action_ref,evidence_ids,provenance_json,creator_active_at_publish,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    action_ref,
+                    str(instance.run_id),
+                    str(instance.creator_agent_id),
+                    str(instance.action_type),
+                    json.dumps(dict(instance.definition), sort_keys=True),
+                    json.dumps(dict(instance.context), sort_keys=True),
+                    int(instance.generated_at_step),
+                    str(instance.state_version),
+                    str(instance.validity_policy),
+                    instance.parent_action_ref,
+                    json.dumps(list(instance.evidence_ids)),
+                    json.dumps(dict(instance.provenance), sort_keys=True),
+                    int(bool(instance.creator_active_at_publish)),
+                    _now(),
+                ),
+            )
+        return action_ref
+
+    def list_action_instances(self, run_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM action_instances WHERE run_id=? ORDER BY generated_at_step, action_ref",
+            (run_id,),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["definition"] = json.loads(d.pop("definition_json"))
+            d["context"] = json.loads(d.pop("context_json"))
+            d["evidence_ids"] = json.loads(d.pop("evidence_ids"))
+            d["provenance"] = json.loads(d.pop("provenance_json"))
+            out.append(d)
+        return out
+
+    def record_agent_proposal(
+        self,
+        proposal: Any,
+        *,
+        run_id: str,
+        disposition: str,
+        planner_decision_id: int | None = None,
+    ) -> str:
+        proposal_id = str(proposal.proposal_id)
+        existing = self.conn.execute(
+            "SELECT proposal_id FROM agent_action_proposals WHERE proposal_id=?", (proposal_id,)
+        ).fetchone()
+        source_value = getattr(proposal, "source", None)
+        if source_value is None:
+            inst = self.conn.execute(
+                "SELECT creator_agent_id FROM action_instances WHERE action_ref=?",
+                (proposal.action_ref,),
+            ).fetchone()
+            source_value = (
+                "own" if inst is not None and inst[0] == proposal.agent_id else "cross_agent"
+            )
+        if existing is not None:
+            self.update_agent_proposal_disposition(
+                proposal_id, disposition, planner_decision_id=planner_decision_id
+            )
+            return proposal_id
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO agent_action_proposals(proposal_id,run_id,step,agent_id,creator_agent_id,"
+                "source,action_ref,action_type,definition_json,planner_payload_json,evidence_ids,"
+                "criteria_json,disposition,planner_decision_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    proposal_id,
+                    str(run_id),
+                    int(proposal.step),
+                    str(proposal.agent_id),
+                    str(proposal.creator_agent_id),
+                    str(source_value),
+                    str(proposal.action_ref),
+                    str(proposal.action_type),
+                    json.dumps(dict(proposal.definition), sort_keys=True),
+                    json.dumps(dict(proposal.planner_payload), sort_keys=True),
+                    json.dumps(list(proposal.evidence_ids)),
+                    json.dumps(dict(getattr(proposal, "criteria", {}) or {}), sort_keys=True),
+                    str(disposition),
+                    int(planner_decision_id) if planner_decision_id is not None else None,
+                    _now(),
+                ),
+            )
+        return proposal_id
+
+    def update_agent_proposal_disposition(
+        self,
+        proposal_id: str,
+        disposition: str,
+        planner_decision_id: int | None = None,
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE agent_action_proposals SET disposition=?, planner_decision_id=? WHERE proposal_id=?",
+                (str(disposition), planner_decision_id, proposal_id),
+            )
+
+    def list_agent_proposals(self, run_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM agent_action_proposals WHERE run_id=? ORDER BY step, proposal_id",
+            (run_id,),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["definition"] = json.loads(d.pop("definition_json"))
+            d["planner_payload"] = json.loads(d.pop("planner_payload_json"))
+            d["evidence_ids"] = json.loads(d.pop("evidence_ids"))
+            d["criteria"] = json.loads(d.pop("criteria_json"))
+            out.append(d)
+        return out
+
+    def record_authorized_reuse(
+        self,
+        reuse: Any,
+        *,
+        run_id: str,
+        planner_decision_id: int | None = None,
+    ) -> str:
+        reuse_id = str(reuse.reuse_id)
+        existing = self.conn.execute(
+            "SELECT reuse_id FROM action_reuse WHERE reuse_id=?", (reuse_id,)
+        ).fetchone()
+        if existing is not None:
+            return reuse_id
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO action_reuse(reuse_id,run_id,step,proposal_id,action_ref,creator_agent_id,"
+                "adopter_agent_id,action_type,planner_decision_ref,planner_decision_id,executed,"
+                "outcome_json,evidence_ids,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    reuse_id,
+                    str(run_id),
+                    int(reuse.step),
+                    str(reuse.proposal_id),
+                    str(reuse.action_ref),
+                    str(reuse.creator_agent_id),
+                    str(reuse.adopter_agent_id),
+                    str(reuse.action_type),
+                    getattr(reuse, "planner_decision_ref", None),
+                    int(planner_decision_id) if planner_decision_id is not None else None,
+                    0,
+                    "{}",
+                    json.dumps(list(reuse.evidence_ids)),
+                    _now(),
+                ),
+            )
+        return reuse_id
+
+    def record_execution(self, execution: Any) -> str:
+        reuse_id = str(execution.reuse_id)
+        row = self.conn.execute(
+            "SELECT reuse_id FROM action_reuse WHERE reuse_id=?", (reuse_id,)
+        ).fetchone()
+        if row is None:
+            raise LedgerInvariantError(f"execution references unknown reuse_id: {reuse_id}")
+        outcome = dict(getattr(execution, "outcome", {}) or {})
+        outcome["execution_id"] = str(execution.execution_id)
+        outcome["execution_status"] = str(execution.status)
+        outcome["execution_evidence_ids"] = list(execution.evidence_ids)
+        with self.conn:
+            self.conn.execute(
+                "UPDATE action_reuse SET executed=1, outcome_json=? WHERE reuse_id=?",
+                (json.dumps(outcome, sort_keys=True), reuse_id),
+            )
+        return str(execution.execution_id)
+
+    def list_action_reuses(self, run_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM action_reuse WHERE run_id=? ORDER BY step, reuse_id",
+            (run_id,),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["outcome"] = json.loads(d.pop("outcome_json"))
+            d["evidence_ids"] = json.loads(d.pop("evidence_ids"))
             out.append(d)
         return out
 

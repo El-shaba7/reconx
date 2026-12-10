@@ -501,6 +501,10 @@ def _check_multi_agent_metadata(
     tools = res.get("tool_invocations")
     plans = res.get("planner_decisions")
     tourns = res.get("tournaments")
+    action_instances = res.get("action_instances")
+    agent_proposals = res.get("agent_proposals")
+    authorized_reuses = res.get("authorized_reuses")
+    executions = res.get("executions")
 
     if tools is not None and not isinstance(tools, list):
         errors.append(f"MALFORMED tool_invocations (not a list): {cell}")
@@ -511,6 +515,15 @@ def _check_multi_agent_metadata(
     if tourns is not None and not isinstance(tourns, list):
         errors.append(f"MALFORMED tournaments (not a list): {cell}")
         return
+    for _name, _value in (
+        ("action_instances", action_instances),
+        ("agent_proposals", agent_proposals),
+        ("authorized_reuses", authorized_reuses),
+        ("executions", executions),
+    ):
+        if _value is not None and not isinstance(_value, list):
+            errors.append(f"MALFORMED {_name} (not a list): {cell}")
+            return
 
     if arm == "D" and not plans:
         errors.append(f"MISSING planner_decisions for coordinated Arm D run: {cell}")
@@ -558,6 +571,13 @@ def _check_multi_agent_metadata(
             )
         else:
             behavioral_refs.extend(ev_ids)
+        if p_item.get("action_ref") not in (None, ""):
+            if p_item.get("proposal_disposition") != "ACCEPTED":
+                errors.append(
+                    f"CTAP decision with action_ref must be ACCEPTED in {cell}: {p_item.get('proposal_disposition')!r}"
+                )
+            if not p_item.get("proposal_id"):
+                errors.append(f"CTAP decision missing proposal_id in {cell}")
 
     for idx, tr_item in enumerate(tourns or []):
         if not isinstance(tr_item, dict):
@@ -641,6 +661,65 @@ def _check_multi_agent_metadata(
                         f"LEDGER MISMATCH in {cell}: tournament_evaluations "
                         f"ledger={n_tourns_db} != run_result={len(tourns)}"
                     )
+                tables = {
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                if "action_instances" in tables:
+                    db_instances = {
+                        str(r[0]): str(r[1])
+                        for r in conn.execute(
+                            "SELECT action_ref, action_type FROM action_instances WHERE run_id=?",
+                            (cell,),
+                        )
+                    }
+                    if "TERMINATE" in db_instances.values():
+                        errors.append(f"{REPRO_ERROR}: TERMINATE is not transferable in {cell}")
+                    for p_item in plans or []:
+                        if not isinstance(p_item, dict):
+                            continue
+                        ref = p_item.get("action_ref")
+                        if ref:
+                            if ref not in db_instances:
+                                errors.append(
+                                    f"{REPRO_ERROR}: untraceable CTAP action_ref {ref!r} in {cell}"
+                                )
+                            elif db_instances[ref] != p_item.get("action"):
+                                errors.append(
+                                    f"{REPRO_ERROR}: CTAP action_ref/action mismatch for {ref!r} in {cell}"
+                                )
+                    if action_instances is not None:
+                        n_inst_db = int(
+                            conn.execute(
+                                "SELECT COUNT(*) FROM action_instances WHERE run_id=?", (cell,)
+                            ).fetchone()[0]
+                        )
+                        if n_inst_db != len(action_instances):
+                            errors.append(
+                                f"LEDGER MISMATCH in {cell}: action_instances ledger={n_inst_db} != run_result={len(action_instances)}"
+                            )
+                if "agent_action_proposals" in tables and agent_proposals is not None:
+                    n_prop_db = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM agent_action_proposals WHERE run_id=?", (cell,)
+                        ).fetchone()[0]
+                    )
+                    if n_prop_db != len(agent_proposals):
+                        errors.append(
+                            f"LEDGER MISMATCH in {cell}: agent_action_proposals ledger={n_prop_db} != run_result={len(agent_proposals)}"
+                        )
+                if "action_reuse" in tables and authorized_reuses is not None:
+                    n_reuse_db = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM action_reuse WHERE run_id=?", (cell,)
+                        ).fetchone()[0]
+                    )
+                    if n_reuse_db != len(authorized_reuses):
+                        errors.append(
+                            f"LEDGER MISMATCH in {cell}: action_reuse ledger={n_reuse_db} != run_result={len(authorized_reuses)}"
+                        )
             finally:
                 conn.close()
         except sqlite3.DatabaseError as exc:

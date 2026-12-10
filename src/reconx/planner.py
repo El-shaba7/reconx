@@ -32,8 +32,11 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from .action_pool import AgentProposal
 from .prompts import (
     PLANNER_ACTIONS,
+    PLANNER_OPTIONAL_KEYS,
+    PLANNER_REQUIRED_KEYS,
     PLANNER_SCHEMA_VERSION,
     PLANNER_TOP_LEVEL_KEYS,
 )
@@ -189,6 +192,10 @@ class PlannerDecision:
     evidence_ids: tuple[str, ...]
     overridden_action: str | None = None
     override_reason: str | None = None
+    action_ref: str | None = None
+    proposal_id: str | None = None
+    proposal_disposition: str = "NO_PROPOSAL"
+    authorization_adjustments: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -203,6 +210,10 @@ class PlannerDecision:
             "evidence_ids": list(self.evidence_ids),
             "overridden_action": self.overridden_action,
             "override_reason": self.override_reason,
+            "action_ref": self.action_ref,
+            "proposal_id": self.proposal_id,
+            "proposal_disposition": self.proposal_disposition,
+            "authorization_adjustments": list(self.authorization_adjustments),
         }
 
 
@@ -229,6 +240,23 @@ def _terminal_guard_reason(state: PlannerState) -> str | None:
     ):
         return "diminishing_returns: specification unchanged and no unprobed inputs remain"
     return None
+
+
+@dataclass(frozen=True)
+class PlannerStopDecision:
+    """Centralized termination decision, kept separate from CTAP proposals."""
+
+    step: int
+    reason: str
+    valid: bool = True
+
+
+def planner_stop_decision(state: PlannerState) -> PlannerStopDecision | None:
+    """Return a valid stop decision when hard central termination guards hold."""
+    reason = _terminal_guard_reason(state)
+    if reason is None:
+        return None
+    return PlannerStopDecision(step=state.step, reason=reason)
 
 
 def allowed_actions(state: PlannerState) -> tuple[str, ...]:
@@ -530,13 +558,22 @@ def parse_planner_reply(
         return None, err or "unparseable planner reply"
 
     keys = set(parsed)
-    missing = PLANNER_TOP_LEVEL_KEYS - keys
+    missing = PLANNER_REQUIRED_KEYS - keys
     extra = keys - PLANNER_TOP_LEVEL_KEYS
     if missing or extra:
         return None, (
             f"invalid planner keys (missing={sorted(missing)}, "
             f"unexpected={sorted(extra)})"
         )
+    for optional_key in PLANNER_OPTIONAL_KEYS & keys:
+        value = parsed[optional_key]
+        if optional_key in ("action_ref", "proposal_id"):
+            if not isinstance(value, str) or not value:
+                return None, f"{optional_key} must be a non-empty string"
+        elif optional_key == "probe_k" and (
+            isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= 4)
+        ):
+            return None, f"probe_k must be an integer in [1, 4], got {value!r}"
     if parsed["schema_version"] != PLANNER_SCHEMA_VERSION:
         return None, (
             f"planner schema_version {parsed['schema_version']!r} != "
@@ -565,17 +602,45 @@ def parse_planner_reply(
     return parsed, None
 
 
+def _guard_fallback(
+    fallback: PlannerDecision,
+    reason: str,
+    *,
+    overridden_action: str | None = None,
+    disposition: str = "REJECTED_INVALID",
+) -> PlannerDecision:
+    return PlannerDecision(
+        step=fallback.step,
+        action=fallback.action,
+        tournament_k=fallback.tournament_k,
+        probe_k=fallback.probe_k,
+        source="guard_override",
+        rationale=fallback.rationale,
+        confidence=fallback.confidence,
+        evidence_ids=fallback.evidence_ids,
+        overridden_action=overridden_action,
+        override_reason=reason,
+        action_ref=None,
+        proposal_id=None,
+        proposal_disposition=disposition,
+        authorization_adjustments=(),
+    )
+
+
 def adjudicate_planner_step(
     state: PlannerState,
     model_reply: str | None = None,
+    *,
+    valid_action_refs: Iterable[str] | None = None,
+    valid_proposal_ids: Iterable[str] | None = None,
+    proposal_disposition: str = "NO_PROPOSAL",
 ) -> PlannerDecision:
-    """Validate optional model planner output against hard safety/budget guards.
+    """Validate a planner proposal against hard safety/budget guards.
 
-    If ``model_reply`` is omitted, returns ``select_next_action(state)``.
-    If ``model_reply`` is provided and valid AND its action is in
-    ``allowed_actions(state)``, honors the model's choice (with budget-clamped
-    ``tournament_k`` / ``probe_k``). Otherwise fails closed to
-    ``select_next_action(state)`` with ``source="guard_override"``.
+    Phase 3 supplies deterministic agent proposals as ``model_reply`` JSON; no
+    additional model call is made. Optional ``action_ref`` / ``proposal_id``
+    are accepted only when they resolve in the current-run sets. Invalid refs
+    fail closed to the deterministic rule policy with a recorded override.
     """
     fallback = select_next_action(state)
     if model_reply is None:
@@ -584,32 +649,38 @@ def adjudicate_planner_step(
     legal = set(allowed_actions(state))
     parsed, err = parse_planner_reply(model_reply, state.citable_evidence_ids)
     if err is not None or parsed is None:
-        return PlannerDecision(
-            step=fallback.step,
-            action=fallback.action,
-            tournament_k=fallback.tournament_k,
-            probe_k=fallback.probe_k,
-            source="guard_override",
-            rationale=fallback.rationale,
-            confidence=fallback.confidence,
-            evidence_ids=fallback.evidence_ids,
-            overridden_action=None,
-            override_reason=err,
+        return _guard_fallback(
+            fallback,
+            err or "unparseable planner reply",
+            disposition="REJECTED_INVALID",
         )
+
+    action_ref = parsed.get("action_ref")
+    proposal_id = parsed.get("proposal_id")
+    if action_ref is not None:
+        refs = set(valid_action_refs or ())
+        if action_ref not in refs:
+            return _guard_fallback(
+                fallback,
+                f"unknown or cross-run action_ref {action_ref!r}",
+                disposition="REJECTED_INVALID",
+            )
+    if proposal_id is not None:
+        ids = set(valid_proposal_ids or ())
+        if proposal_id not in ids:
+            return _guard_fallback(
+                fallback,
+                f"unknown proposal_id {proposal_id!r}",
+                disposition="REJECTED_INVALID",
+            )
 
     action = parsed["action"]
     if action not in legal:
-        return PlannerDecision(
-            step=fallback.step,
-            action=fallback.action,
-            tournament_k=fallback.tournament_k,
-            probe_k=fallback.probe_k,
-            source="guard_override",
-            rationale=fallback.rationale,
-            confidence=fallback.confidence,
-            evidence_ids=fallback.evidence_ids,
+        return _guard_fallback(
+            fallback,
+            f"action {action!r} disallowed by state/cycle guard (allowed={sorted(legal)})",
             overridden_action=action,
-            override_reason=f"action {action!r} disallowed by state/cycle guard (allowed={sorted(legal)})",
+            disposition="REJECTED_INVALID",
         )
 
     tk = (
@@ -617,15 +688,84 @@ def adjudicate_planner_step(
         if action == ACTION_IMPLEMENT_CANDIDATES
         else 1
     )
-    pk = _negotiate_probe_k(state) if action == ACTION_PROBE_DYNAMIC else 0
+    pk = 0
+    if action == ACTION_PROBE_DYNAMIC:
+        negotiated_pk = _negotiate_probe_k(state)
+        pk = min(parsed.get("probe_k", negotiated_pk), negotiated_pk)
     cited = tuple(dict.fromkeys(parsed["focus_evidence_ids"])) or fallback.evidence_ids
     return PlannerDecision(
         step=state.step,
         action=action,
         tournament_k=tk,
         probe_k=pk,
-        source="model_validated",
+        source="agent_validated" if proposal_id else "model_validated",
         rationale=parsed["rationale"].strip(),
         confidence=state.spec_confidence,
         evidence_ids=cited,
+        action_ref=action_ref,
+        proposal_id=proposal_id,
+        proposal_disposition="ACCEPTED" if proposal_id else proposal_disposition,
+        authorization_adjustments=(),
     )
+
+
+@dataclass(frozen=True)
+class ArbitrationOutcome:
+    """Result of neutral deterministic CTAP proposal arbitration."""
+
+    selected: AgentProposal | None
+    dispositions: dict[str, str]
+    rationale: str
+
+
+def _criteria_float(criteria: dict[str, Any], key: str, default: float = 0.0) -> float:
+    value = criteria.get(key)
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else default
+
+
+def arbitrate_agent_proposals(
+    proposals: Iterable[AgentProposal],
+    legal_actions: Iterable[str],
+) -> ArbitrationOutcome:
+    """Neutral deterministic arbitration over declared proposal criteria.
+
+    Ordering is score (higher), cost (lower), evidence count (higher),
+    then proposal_id. Agent identity is never used as a priority signal.
+    """
+    legal = set(legal_actions)
+    dispositions: dict[str, str] = {}
+    eligible: list[AgentProposal] = []
+    for proposal in proposals:
+        if proposal.action_type == ACTION_TERMINATE or proposal.action_type not in legal:
+            dispositions[proposal.proposal_id] = "REJECTED_INVALID"
+        else:
+            eligible.append(proposal)
+    if not eligible:
+        return ArbitrationOutcome(
+            selected=None,
+            dispositions=dispositions,
+            rationale="no valid CTAP proposals under declared neutral criteria",
+        )
+
+    def key(proposal: AgentProposal) -> tuple[float, int, int, str]:
+        criteria = proposal.criteria if isinstance(proposal.criteria, dict) else {}
+        score = _criteria_float(criteria, "score", 0.0)
+        cost_value = criteria.get("cost")
+        cost = int(cost_value) if isinstance(cost_value, int) and not isinstance(cost_value, bool) else 10**9
+        return (-score, cost, -len(proposal.evidence_ids), proposal.proposal_id)
+
+    ordered = tuple(sorted(eligible, key=key))
+    selected = ordered[0]
+    criteria = selected.criteria if isinstance(selected.criteria, dict) else {}
+    for proposal in eligible:
+        dispositions[proposal.proposal_id] = (
+            "ACCEPTED" if proposal.proposal_id == selected.proposal_id else "VALID_NOT_SELECTED"
+        )
+    rationale = (
+        "neutral arbitration by declared criteria: "
+        f"score={_criteria_float(criteria, 'score', 0.0)}, "
+        f"cost={criteria.get('cost')}, evidence_count={len(selected.evidence_ids)}, "
+        "tie_break=proposal_id; "
+        f"valid_proposals={len(eligible)}, input_proposals={len(dispositions)}"
+    )
+    return ArbitrationOutcome(selected=selected, dispositions=dispositions, rationale=rationale)
