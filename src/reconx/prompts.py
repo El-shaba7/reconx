@@ -597,9 +597,11 @@ PLANNER_ACTIONS = (
     "REPAIR_COMPILE",
     "TERMINATE",
 )
-PLANNER_TOP_LEVEL_KEYS = frozenset(
+PLANNER_REQUIRED_KEYS = frozenset(
     {"schema_version", "action", "tournament_k", "rationale", "focus_evidence_ids"}
 )
+PLANNER_OPTIONAL_KEYS = frozenset({"action_ref", "proposal_id", "probe_k"})
+PLANNER_TOP_LEVEL_KEYS = PLANNER_REQUIRED_KEYS | PLANNER_OPTIONAL_KEYS
 
 PLANNER_SYSTEM = """You are the Coordinator Planner role in a black-box behavioral reconstruction system.
 

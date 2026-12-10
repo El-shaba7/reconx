@@ -43,12 +43,14 @@ import re
 import sqlite3
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from . import ALL_ARMS as ARMS
 from . import PROMPT_VERSION
+from .action_pool import ActionPool, ActionPoolError, BudgetContext, EvidenceScope
+from .agent_runtime import AgentRegistry, AgentRunner
 from .backend import BackendBase, ModelResponse
 from .candidate import Candidate, compile_candidate, extract_c_source
 from .config import ExperimentConfig
@@ -62,9 +64,12 @@ from .planner import (
     ACTION_REFINE_SPEC,
     ACTION_REPAIR_COMPILE,
     ACTION_TERMINATE,
+    PlannerDecision,
     PlannerState,
     adjudicate_planner_step,
     allowed_actions,
+    arbitrate_agent_proposals,
+    planner_stop_decision,
     select_next_action,
 )
 from .prompts import (
@@ -72,7 +77,6 @@ from .prompts import (
     ANALYST_SYSTEM,
     COMPILE_EVENT_MAX_DIAGNOSTIC,
     IMPL_SYSTEM,
-    PLANNER_SYSTEM,
     PROMPT_BUDGET_ESTIMATE,
     analyst_user,
     compile_repair_user,
@@ -82,7 +86,6 @@ from .prompts import (
     impl_spec_user,
     impl_tournament_user,
     messages,
-    planner_user,
     select_analyst_evidence,
     tool_assisted_analyst_user,
 )
@@ -212,6 +215,11 @@ class RunContext:
     tool_invocations: list = field(default_factory=list)
     planner_decisions: list = field(default_factory=list)
     tournaments: list = field(default_factory=list)
+    # ---- Phase 3 CTAP runtime accounting (Arm D only) -------------------
+    action_instances: list = field(default_factory=list)
+    agent_proposals: list = field(default_factory=list)
+    authorized_reuses: list = field(default_factory=list)
+    executions: list = field(default_factory=list)
     # per-round compilation outcome of the round's terminal source
     round_compiles: dict = field(default_factory=dict)
     obs_seq: int = 0
@@ -1439,6 +1447,12 @@ def _run_arm_d(
     bin_parent = Path(ctx.oracle.binary).resolve().parent
     allowed_roots = (DEFAULT_BIN_DIR, bin_parent)
 
+    # Phase 3 CTAP runtime state: explicit agents, run-scoped pool, no LLM calls.
+    agent_registry = AgentRegistry()
+    agent_runner = AgentRunner(agent_registry)
+    ctap_pool = ActionPool(ctx.run_id, agent_registry)
+    ctap_recent_refs: list[str] = []
+
     def _run_diff_and_analyze(cur_rnd: int) -> None:
         nonlocal open_pool, final_mismatch_ids, diff_summary, new_evidence_since_spec
         nonlocal tool_seq, best_open_cex, last_seen_spec_version, stagnant_rounds
@@ -1567,35 +1581,116 @@ def _run_arm_d(
         )
 
         legal = allowed_actions(pstate)
-        if (
-            has_synthesized_round0
-            and len(legal) > 2
-            and pstate.calls_remaining >= 4
-            and ctx.time_left()
-        ):
-            p_user = planner_user(pstate.prompt_summary(), legal, citable_ids)
-            p_resp = _model_call(
-                ctx,
-                "planner",
-                messages(PLANNER_SYSTEM, p_user),
-                synth_round,
-                {"phase": "coordination", "arm": "D", "step": step},
+        evidence_scope = EvidenceScope(
+            run_id=ctx.run_id,
+            known_evidence_ids=frozenset(citable_ids),
+        )
+        authorized_reuse = None
+        selected_proposal = None
+        stop_decision = planner_stop_decision(pstate)
+        if stop_decision is not None:
+            decision = PlannerDecision(
+                step=step,
+                action=ACTION_TERMINATE,
+                tournament_k=1,
+                probe_k=0,
+                source="planner_stop",
+                rationale=stop_decision.reason,
+                confidence=pstate.spec_confidence,
+                evidence_ids=tuple(citable_ids[:4]),
+                proposal_disposition="STOP_DECISION",
             )
-            post_call_state = PlannerState(
-                **{
-                    **pstate.__dict__,
-                    "calls_remaining": max(
-                        0, ctx.budgets.model_calls_max_per_run - ctx.model_calls
-                    ),
-                }
-            )
-            decision = adjudicate_planner_step(post_call_state, p_resp.text)
         else:
-            decision = select_next_action(pstate)
+            budget_context = BudgetContext(
+                calls_remaining=calls_rem,
+                oracle_execs_remaining=oracle_rem,
+                cand_execs_remaining=cand_rem,
+            )
+            step_result = agent_runner.run_step(
+                ctap_pool,
+                step=step,
+                summary=pstate.prompt_summary(),
+                legal_actions=legal,
+                citable_evidence_ids=citable_ids,
+                budget=budget_context,
+                evidence_scope=evidence_scope,
+                recent_actions=tuple(action_history),
+                recent_refs=tuple(ctap_recent_refs),
+            )
+            known_instance_refs = {str(row.get("action_ref")) for row in ctx.action_instances}
+            for instance in step_result.new_instances:
+                ctx.ledger.record_action_instance(instance)
+                if instance.action_ref not in known_instance_refs:
+                    row = asdict(instance)
+                    row["run_id"] = ctx.run_id
+                    ctx.action_instances.append(row)
+                    known_instance_refs.add(instance.action_ref)
+            arbitration = arbitrate_agent_proposals(step_result.proposals, legal)
+            proposal_rows: dict[str, dict[str, Any]] = {}
+            for proposal in step_result.proposals:
+                disposition = arbitration.dispositions.get(
+                    proposal.proposal_id, "VALID_NOT_SELECTED"
+                )
+                ctx.ledger.record_agent_proposal(
+                    proposal,
+                    run_id=ctx.run_id,
+                    disposition=disposition,
+                )
+                row = asdict(proposal)
+                row["run_id"] = ctx.run_id
+                row["source"] = (
+                    "own" if proposal.creator_agent_id == proposal.agent_id else "cross_agent"
+                )
+                row["disposition"] = disposition
+                row["arbitration_rationale"] = arbitration.rationale
+                ctx.agent_proposals.append(row)
+                proposal_rows[proposal.proposal_id] = row
+            selected_proposal = arbitration.selected
+            if selected_proposal is not None:
+                payload = dict(selected_proposal.planner_payload)
+                payload["rationale"] = f"{payload['rationale']} arbitration: {arbitration.rationale}"
+                decision = adjudicate_planner_step(
+                    pstate,
+                    json.dumps(payload),
+                    valid_action_refs={row.get("action_ref") for row in ctx.action_instances},
+                    valid_proposal_ids={p.proposal_id for p in step_result.proposals},
+                )
+                if decision.proposal_disposition == "ACCEPTED" and decision.action_ref:
+                    try:
+                        authorized_reuse = ctap_pool.record_authorization(
+                            selected_proposal,
+                            decision.as_dict(),
+                            evidence_scope=evidence_scope,
+                            authorization_evidence_ids=(),
+                        )
+                    except ActionPoolError as exc:  # reject without silently rewriting
+                        fallback = select_next_action(pstate)
+                        decision = replace(
+                            fallback,
+                            source="guard_override",
+                            overridden_action=selected_proposal.action_type,
+                            override_reason=f"CTAP authorization rejected: {exc}",
+                            proposal_disposition="REJECTED_INVALID",
+                        )
+                        authorized_reuse = None
+                        proposal_rows[selected_proposal.proposal_id]["disposition"] = "REJECTED_INVALID"
+                        ctx.ledger.update_agent_proposal_disposition(
+                            selected_proposal.proposal_id, "REJECTED_INVALID"
+                        )
+                elif decision.source == "guard_override":
+                    proposal_rows[selected_proposal.proposal_id]["disposition"] = "REJECTED_INVALID"
+                    ctx.ledger.update_agent_proposal_disposition(
+                        selected_proposal.proposal_id, "REJECTED_INVALID"
+                    )
+                    ctx.notes.append(
+                        f"CTAP proposal {selected_proposal.proposal_id} rejected: {decision.override_reason}"
+                    )
+            else:
+                decision = select_next_action(pstate)
 
         dec_dict = decision.as_dict()
         ctx.planner_decisions.append(dec_dict)
-        ctx.ledger.record_planner_decision(
+        planner_decision_id = ctx.ledger.record_planner_decision(
             run_id=ctx.run_id,
             step=step,
             round_no=synth_round,
@@ -1610,8 +1705,34 @@ def _run_arm_d(
             rationale=decision.rationale,
             evidence_ids=decision.evidence_ids,
             state=pstate.prompt_summary(),
+            action_ref=decision.action_ref,
+            proposal_id=decision.proposal_id,
+            proposal_disposition=decision.proposal_disposition,
+            authorization_adjustments=decision.authorization_adjustments,
         )
+        if authorized_reuse is not None:
+            ctx.ledger.record_authorized_reuse(
+                authorized_reuse,
+                run_id=ctx.run_id,
+                planner_decision_id=planner_decision_id,
+            )
+            row = asdict(authorized_reuse)
+            row["run_id"] = ctx.run_id
+            row["planner_decision_id"] = planner_decision_id
+            ctx.authorized_reuses.append(row)
+            if selected_proposal is not None:
+                ctx.ledger.update_agent_proposal_disposition(
+                    selected_proposal.proposal_id,
+                    "ACCEPTED",
+                    planner_decision_id=planner_decision_id,
+                )
+                for existing in ctx.agent_proposals:
+                    if existing.get("proposal_id") == selected_proposal.proposal_id:
+                        existing["disposition"] = "ACCEPTED"
+                        existing["planner_decision_id"] = planner_decision_id
         action_history.append(decision.action)
+        if decision.action_ref:
+            ctap_recent_refs.append(decision.action_ref)
 
         if decision.action == ACTION_TERMINATE:
             ctx.stop_reason = decision.rationale
@@ -2038,6 +2159,21 @@ def _run_arm_d(
                         ctx, synth_round, candidate, previous_valid=False
                     )
 
+        if authorized_reuse is not None:
+            try:
+                execution_event = ctap_pool.record_execution(
+                    authorized_reuse,
+                    outcome={"action": decision.action, "status": "executed"},
+                    evidence_scope=evidence_scope,
+                    execution_evidence_ids=tuple(decision.evidence_ids[:1]),
+                )
+                ctx.ledger.record_execution(execution_event)
+                row = asdict(execution_event)
+                row["run_id"] = ctx.run_id
+                ctx.executions.append(row)
+            except (ActionPoolError, LedgerInvariantError) as exc:
+                ctx.notes.append(f"CTAP execution record failed: {exc}")
+
         step += 1
 
     return rounds_used, candidate, final_mismatch_ids
@@ -2344,6 +2480,10 @@ def run_arm(ctx: RunContext) -> dict[str, Any]:
         "tool_invocations": ctx.tool_invocations,
         "planner_decisions": ctx.planner_decisions,
         "tournaments": ctx.tournaments,
+        "action_instances": ctx.action_instances,
+        "agent_proposals": ctx.agent_proposals,
+        "authorized_reuses": ctx.authorized_reuses,
+        "executions": ctx.executions,
         "stop_reason": ctx.stop_reason,
         "provenance": provenance_run_block(ctx.provenance),
         "failure_category": failure_category,
