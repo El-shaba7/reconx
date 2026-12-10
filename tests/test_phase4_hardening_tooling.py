@@ -50,6 +50,7 @@ import shutil
 
 import pytest
 
+import reconx.arms as arms_mod
 from reconx.__main__ import main as cli_main
 from reconx.ablation import ABLATION_SCHEMA_VERSION, run_ctap_ablation
 from reconx.arms import RunContext, run_arm
@@ -83,6 +84,10 @@ from reconx.tournament import (
     EVIDENCE_FULL,
     EVIDENCE_NONE,
     EVIDENCE_PARTIAL,
+    OUTCOME_INCONCLUSIVE_BUDGET,
+    OUTCOME_VERIFIED_WINNER,
+    _code_hashes,
+    _subset_priority_hash,
     evaluate_tournament,
 )
 from reconx.verify import REPRO_ERROR, frozen_token_budget, verify_artifacts
@@ -117,24 +122,28 @@ int main(void) {
 """
 
 
-def _variant_with_hash_order(
-    src_a: str, src_b: str, *, want_a_lower_hash: bool
+def _salt_for_seeded_priority(
+    first_src: str,
+    second_src: str,
+    *,
+    selection_seed: int | str,
+    tournament_id: str,
 ) -> tuple[str, str]:
-    """Deterministically salt ``src_a`` comment so sha256(a) < sha256(b) (or >)."""
-    import hashlib
-
-    sha_b = hashlib.sha256(src_b.encode("utf-8")).hexdigest()
+    """Deterministically salt ``first_src`` so it wins seeded subset priority over ``second_src``."""
+    sha2, norm2 = _code_hashes(second_src)
+    prio2 = _subset_priority_hash(selection_seed, tournament_id, sha2, norm2)
     for nonce in range(512):
-        candidate_a = f"/* nonce={nonce:03d} */\n{src_a}"
-        sha_a = hashlib.sha256(candidate_a.encode("utf-8")).hexdigest()
-        if want_a_lower_hash and sha_a < sha_b:
-            return candidate_a, src_b
-        if not want_a_lower_hash and sha_a > sha_b:
-            return candidate_a, src_b
-    raise AssertionError("unreachable: failed to find hash ordering nonce")
+        cand1 = f"/* salt={nonce:03d} */\n{first_src}"
+        sha1, norm1 = _code_hashes(cand1)
+        prio1 = _subset_priority_hash(selection_seed, tournament_id, sha1, norm1)
+        if prio1 < prio2:
+            return cand1, second_src
+    raise AssertionError("unreachable: failed to find seeded priority nonce")
 
 
-def test_tournament_order_independent_subquota_allocation_cap1(tmp_path, built_targets):
+def test_tournament_never_promotes_unevaluated_entrant_and_seeded_order_independence(
+    tmp_path, built_targets
+):
     limits = ProcessLimits(timeout_s=2.0, mem_mb=256, out_cap_bytes=65536)
     oracle = load_oracle("rld", limits, DEFAULT_BIN_DIR)
     o_empty = oracle.observe(b"")
@@ -147,89 +156,354 @@ def test_tournament_order_independent_subquota_allocation_cap1(tmp_path, built_t
         ("rld#obs0003", b"\x01Z"),
     ]
 
-    # Sub-case A: lower-hash candidate is BUGGY (gets the 1 execution, fails 0/1 ->
-    # falsified), higher-hash candidate is OK (unevaluated 0/0 -> unfalsified).
-    # Reversing [buggy, ok] <-> [ok, buggy] must evaluate the exact same buggy code
-    # and promote the exact same unfalsified ok code in BOTH orders!
-    buggy_low, ok_high = _variant_with_hash_order(
-        _BUGGY_C, _EMPTY_OK_RLD_C, want_a_lower_hash=True
+    fixed_seed = 777
+    fixed_tid = "rld_armD_rep0#tourn00"
+
+    # 1. Unevaluated non-promotion + order-independence test (max_cand_execs=1):
+    # The evaluated entrant is falsified (0/1) while the second compiling entrant
+    # remains unevaluated (evidence_strength == "none").  In BOTH [A, B] and [B, A]
+    # entrant orders, the exact same candidate is evaluated, outcome.inconclusive is
+    # True, outcome.winner_promoted is False, outcome.winner is None, and the
+    # unevaluated entrant is NEVER promoted!
+    falsified_eval, unevaluated_ok = _salt_for_seeded_priority(
+        _BUGGY_C,
+        _EMPTY_OK_RLD_C,
+        selection_seed=fixed_seed,
+        tournament_id=fixed_tid,
     )
     out_ab = evaluate_tournament(
-        [("spec_strict", buggy_low), ("defensive_boundary", ok_high)],
+        [("spec_strict", falsified_eval), ("defensive_boundary", unevaluated_ok)],
         eval_bank,
         oracle=oracle,
         limits=limits,
-        workdir=tmp_path / "cap1_fail_ab",
-        tournament_id="rld#cap1_fail_ab",
+        workdir=tmp_path / "cap1_inconc_ab",
+        tournament_id=fixed_tid,
         step=1,
         round_no=0,
         max_cand_execs=1,
+        selection_seed=fixed_seed,
     )
     out_ba = evaluate_tournament(
-        [("defensive_boundary", ok_high), ("spec_strict", buggy_low)],
+        [("defensive_boundary", unevaluated_ok), ("spec_strict", falsified_eval)],
         eval_bank,
         oracle=oracle,
         limits=limits,
-        workdir=tmp_path / "cap1_fail_ba",
-        tournament_id="rld#cap1_fail_ba",
-        step=2,
+        workdir=tmp_path / "cap1_inconc_ba",
+        tournament_id=fixed_tid,
+        step=1,
         round_no=0,
         max_cand_execs=1,
+        selection_seed=fixed_seed,
     )
-    for out, expected_uneval, expected_win_idx in ((out_ab, (1,), 1), (out_ba, (0,), 0)):
+    for out, expected_uneval in ((out_ab, (1,)), (out_ba, (0,))):
         assert out.allocation_policy == ALLOC_HASH_SUBSET
         assert out.evaluation_complete is False
         assert out.candidate_execs == 1
         assert out.unevaluated_indices == expected_uneval
+        assert out.inconclusive is True
+        assert out.outcome_status == OUTCOME_INCONCLUSIVE_BUDGET
+        assert out.winner_promoted is False
+        assert out.winner is None
+        assert out.winner_index is None
+        assert out.winner_evidence_strength == EVIDENCE_NONE
         d = out.as_dict()
-        assert d["allocation_policy"] == ALLOC_HASH_SUBSET
-        assert d["evaluation_complete"] is False
-        assert d["unevaluated_indices"] == list(expected_uneval)
+        assert d["inconclusive"] is True
+        assert d["outcome_status"] == OUTCOME_INCONCLUSIVE_BUDGET
+        assert d["winner_promoted"] is False
+        assert d["winner_index"] is None
         assert d["winner_evidence_strength"] == EVIDENCE_NONE
-        assert out.winner_index == expected_win_idx
-        assert out.winner is not None and out.winner.source == ok_high
 
     eval_ent_ab = next(e for e in out_ab.entrants if e.evaluated_count == 1)
     eval_ent_ba = next(e for e in out_ba.entrants if e.evaluated_count == 1)
     assert eval_ent_ab.code_sha256 == eval_ent_ba.code_sha256
+    assert eval_ent_ab.pass_count == 0
     assert eval_ent_ab.evidence_strength == EVIDENCE_PARTIAL
-    assert out_ab.winner.code_sha256 == out_ba.winner.code_sha256
 
-    # Sub-case B: lower-hash candidate is OK (gets the 1 execution, passes 1/1 with
-    # partial evidence), higher-hash candidate is BUGGY (unevaluated 0/0).
-    # Reversing [ok, buggy] <-> [buggy, ok] must evaluate and promote ok_low in BOTH orders!
-    ok_low, buggy_high = _variant_with_hash_order(
-        _EMPTY_OK_RLD_C, _BUGGY_C, want_a_lower_hash=True
+    # 2. Seed & tournament_id variation test:
+    # Varying selection_seed or tournament_id varies which candidate hash receives
+    # the sub-quota evaluation, while remaining 100% order-independent for every
+    # fixed (selection_seed, tournament_id) pair.
+    selected_hashes_by_seed: set[str] = set()
+    selected_hashes_by_tid: set[str] = set()
+    for s_val in range(16):
+        r_forward = evaluate_tournament(
+            [("spec_strict", _BUGGY_C), ("defensive_boundary", _EMPTY_OK_RLD_C)],
+            eval_bank,
+            oracle=oracle,
+            limits=limits,
+            workdir=tmp_path / f"seed_var_fwd_{s_val}",
+            tournament_id="step-fixed",
+            step=1,
+            round_no=0,
+            max_cand_execs=1,
+            selection_seed=s_val,
+        )
+        r_reverse = evaluate_tournament(
+            [("defensive_boundary", _EMPTY_OK_RLD_C), ("spec_strict", _BUGGY_C)],
+            eval_bank,
+            oracle=oracle,
+            limits=limits,
+            workdir=tmp_path / f"seed_var_rev_{s_val}",
+            tournament_id="step-fixed",
+            step=1,
+            round_no=0,
+            max_cand_execs=1,
+            selection_seed=s_val,
+        )
+        h_fwd = next(e.code_sha256 for e in r_forward.entrants if e.evaluated_count == 1)
+        h_rev = next(e.code_sha256 for e in r_reverse.entrants if e.evaluated_count == 1)
+        assert h_fwd == h_rev  # strictly order-independent for every seed
+        selected_hashes_by_seed.add(h_fwd)
+
+        t_fwd = evaluate_tournament(
+            [("spec_strict", _BUGGY_C), ("defensive_boundary", _EMPTY_OK_RLD_C)],
+            eval_bank,
+            oracle=oracle,
+            limits=limits,
+            workdir=tmp_path / f"tid_var_fwd_{s_val}",
+            tournament_id=f"tourn-{s_val}",
+            step=s_val,
+            round_no=0,
+            max_cand_execs=1,
+            selection_seed=42,
+        )
+        t_rev = evaluate_tournament(
+            [("defensive_boundary", _EMPTY_OK_RLD_C), ("spec_strict", _BUGGY_C)],
+            eval_bank,
+            oracle=oracle,
+            limits=limits,
+            workdir=tmp_path / f"tid_var_rev_{s_val}",
+            tournament_id=f"tourn-{s_val}",
+            step=s_val,
+            round_no=0,
+            max_cand_execs=1,
+            selection_seed=42,
+        )
+        th_fwd = next(e.code_sha256 for e in t_fwd.entrants if e.evaluated_count == 1)
+        th_rev = next(e.code_sha256 for e in t_rev.entrants if e.evaluated_count == 1)
+        assert th_fwd == th_rev  # strictly order-independent for every tournament_id
+        selected_hashes_by_tid.add(th_fwd)
+        if len(selected_hashes_by_seed) == 2 and len(selected_hashes_by_tid) == 2:
+            break
+
+    assert len(selected_hashes_by_seed) == 2
+    assert len(selected_hashes_by_tid) == 2
+
+    # 3. Positive verified partial evaluation (1/1 pass): evaluated entrant has
+    # evidence_strength == "partial" (!= "none") and pass_count == 1, so it is a
+    # verified partial winner in both [ok, buggy] and [buggy, ok] orders.
+    ok_prio, buggy_other = _salt_for_seeded_priority(
+        _EMPTY_OK_RLD_C,
+        _BUGGY_C,
+        selection_seed=fixed_seed,
+        tournament_id="rld#verified_partial",
     )
     pass_ab = evaluate_tournament(
-        [("spec_strict", ok_low), ("defensive_boundary", buggy_high)],
+        [("spec_strict", ok_prio), ("defensive_boundary", buggy_other)],
         eval_bank,
         oracle=oracle,
         limits=limits,
         workdir=tmp_path / "cap1_pass_ab",
-        tournament_id="rld#cap1_pass_ab",
+        tournament_id="rld#verified_partial",
         step=3,
         round_no=0,
         max_cand_execs=1,
+        selection_seed=fixed_seed,
     )
     pass_ba = evaluate_tournament(
-        [("defensive_boundary", buggy_high), ("spec_strict", ok_low)],
+        [("defensive_boundary", buggy_other), ("spec_strict", ok_prio)],
         eval_bank,
         oracle=oracle,
         limits=limits,
         workdir=tmp_path / "cap1_pass_ba",
-        tournament_id="rld#cap1_pass_ba",
-        step=4,
+        tournament_id="rld#verified_partial",
+        step=3,
         round_no=0,
         max_cand_execs=1,
+        selection_seed=fixed_seed,
     )
-    assert pass_ab.winner is not None and pass_ba.winner is not None
-    assert pass_ab.winner.code_sha256 == pass_ba.winner.code_sha256
-    assert pass_ab.winner.source == ok_low
-    assert pass_ab.winner.evidence_strength == EVIDENCE_PARTIAL
-    assert pass_ba.winner.evidence_strength == EVIDENCE_PARTIAL
-    assert pass_ab.unevaluated_indices == (1,)
-    assert pass_ba.unevaluated_indices == (0,)
+    for out in (pass_ab, pass_ba):
+        assert out.inconclusive is False
+        assert out.outcome_status == OUTCOME_VERIFIED_WINNER
+        assert out.winner_promoted is True
+        assert out.winner is not None and out.winner.source == ok_prio
+        assert out.winner_evidence_strength == EVIDENCE_PARTIAL
+
+
+class _InconclusiveRound1ArmDBackend(BackendBase):
+    """Round 0 promotes a verified candidate; Round 1 hits max_cand_execs=1 with 1 fail + 1 unevaluated."""
+
+    experimental = False
+    model_id = "scripted-inconclusive-round1"
+
+    def __init__(self, r0_src: str, r1_falsified: str, r1_unevaluated: str) -> None:
+        self.r0_src = r0_src
+        self.r1_falsified = r1_falsified
+        self.r1_unevaluated = r1_unevaluated
+        self.analyst_calls = 0
+        self.r1_impl_calls = 0
+
+    def describe(self) -> dict:
+        return {
+            "kind": "mock",
+            "model": self.model_id,
+            "seed": 1,
+            "max_tokens": FROZEN_MAX_TOKENS,
+            "experimental": False,
+        }
+
+    def chat(self, messages, *, role=None, seed=None) -> ModelResponse:
+        user_text = messages[-1]["content"]
+        if role == "analyst":
+            self.analyst_calls += 1
+            if self.analyst_calls == 1:
+                return ModelResponse(
+                    text="## SPEC\nInitial RLD draft.\n\n```json\n{\"claims\": []}\n```\n",
+                    ok=True,
+                    model=self.model_id,
+                    finish_reason="stop",
+                )
+            citable_section = user_text.rsplit("CITABLE EVIDENCE IDS", 1)[-1]
+            matches = re.findall(
+                r"\b[A-Za-z0-9_]+#(?:obs|cex)\d+\b(?!#oracle)", citable_section
+            )
+            ev_id = matches[0] if matches else "rld_armD_rep0#obs0000"
+            delta = {
+                "schema_version": "recon-delta-v2",
+                "spec_delta": [{"op": "add", "text": "Round-1 refinement clause."}],
+                "no_change": False,
+                "justification": "Refine specification for counterexample.",
+                "evidence_ids": [ev_id],
+            }
+            return ModelResponse(
+                text=json.dumps(delta),
+                ok=True,
+                model=self.model_id,
+                finish_reason="stop",
+            )
+
+        if "Round-1 refinement clause." not in user_text:
+            return ModelResponse(
+                text=f"```c\n{self.r0_src}\n```\n",
+                ok=True,
+                model=self.model_id,
+                finish_reason="stop",
+            )
+
+        self.r1_impl_calls += 1
+        chosen = (
+            self.r1_falsified if self.r1_impl_calls == 1 else self.r1_unevaluated
+        )
+        return ModelResponse(
+            text=f"```c\n{chosen}\n```\n",
+            ok=True,
+            model=self.model_id,
+            finish_reason="stop",
+        )
+
+
+def test_arm_d_preserves_existing_candidate_on_inconclusive_tournament(
+    tmp_path, monkeypatch, built_targets
+):
+    run_id = "rld_armD_rep0"
+    run_seed = 101
+    r0_winner_src = (
+        "/* PREEXISTING_ROUND0_WINNER */\n"
+        + _EMPTY_OK_RLD_C
+    )
+    r1_fail_base = (
+        "/* ROUND1_FALSIFIED_ENTRANT */\n"
+        + _BUGGY_C
+    )
+    r1_uneval_base = (
+        "/* ROUND1_UNEVALUATED_ENTRANT */\n"
+        "#include <stdio.h>\n"
+        "int main(void) { int c; while ((c = getchar()) != EOF) putchar(c); return 0; }\n"
+    )
+    # Salt r1_fail_base so in Round-1 tournament (rld_armD_rep0#tourn01, seed=101)
+    # under max_cand_execs=1, r1_falsified is evaluated (0/1 fail) and r1_unevaluated
+    # stays unevaluated (0/0, evidence_strength == "none").
+    r1_falsified, r1_unevaluated = _salt_for_seeded_priority(
+        r1_fail_base,
+        r1_uneval_base,
+        selection_seed=run_seed,
+        tournament_id=f"{run_id}#tourn01",
+    )
+
+    # Force 2 entrants per tournament so Round 1 exercises K=2 entrants under
+    # remaining candidate execution budget rem_cand == 1.
+    monkeypatch.setattr(
+        arms_mod,
+        "strategies_for_k",
+        lambda _k: ("spec_strict", "defensive_boundary"),
+    )
+
+    cfg = smoke_config()
+    cfg.arms = ["D"]
+    cfg.targets = ["rld"]
+    cfg.budgets.rounds_max = 2
+    cfg.budgets.model_calls_max_per_run = 10
+    # Budget math:
+    # - Round 0 tournament: 2 entrants * 2 eval inputs (initial b"" + probed b"\x01A") = 4 execs
+    # - Round 0 diff_test on refinement ([b"\x01A"]): +1 exec => 5 execs used
+    # - Round 1 tournament receives rem_cand = 6 - 5 = 1 (max_cand_execs=1)!
+    cfg.budgets.candidate_exec_max_per_run = 6
+
+    oracle = load_oracle("rld", cfg.process, DEFAULT_BIN_DIR)
+    out_dir = tmp_path / "rld" / "armD_rep0"
+    ledger = Ledger(str(tmp_path / "ledger.sqlite"))
+    backend = _InconclusiveRound1ArmDBackend(
+        r0_winner_src, r1_falsified, r1_unevaluated
+    )
+    try:
+        ctx = RunContext(
+            config=cfg,
+            ledger=ledger,
+            backend=backend,
+            oracle=oracle,
+            target_id="rld",
+            arm="D",
+            rep=0,
+            seed=run_seed,
+            run_id=run_id,
+            out_dir=out_dir,
+            initial=[b""],
+            refinement=[b"\x01A"],
+        )
+        res = run_arm(ctx)
+        db_tourns = ledger.list_tournaments(run_id)
+    finally:
+        ledger.close()
+
+    assert len(res["tournaments"]) == 2
+    assert len(db_tourns) == 2
+
+    t0, t1 = res["tournaments"][0], res["tournaments"][1]
+    assert t0["winner_promoted"] is True
+    assert t0["inconclusive"] is False
+
+    assert t1["candidate_execs"] == 1
+    assert t1["allocation_policy"] == ALLOC_HASH_SUBSET
+    assert t1["inconclusive"] is True
+    assert t1["outcome_status"] == OUTCOME_INCONCLUSIVE_BUDGET
+    assert t1["winner_promoted"] is False
+    assert t1["winner_index"] is None
+    assert t1["winner_evidence_strength"] == EVIDENCE_NONE
+    assert len(t1["unevaluated_indices"]) == 1
+
+    # Arm D MUST preserve the pre-existing Round-0 candidate and never replace
+    # it with the unevaluated Round-1 entrant!
+    assert res["final_candidate_compiles"] is True
+    assert res["final_candidate"]["present"] is True
+    assert res["final_candidate"]["round"] == 0
+    saved_terminal = (out_dir / res["final_candidate"]["path"]).read_text(
+        encoding="utf-8"
+    )
+    assert "PREEXISTING_ROUND0_WINNER" in saved_terminal
+    assert "ROUND1_UNEVALUATED_ENTRANT" not in saved_terminal
+    assert "ROUND1_FALSIFIED_ENTRANT" not in saved_terminal
+    assert list((out_dir / "candidates").glob("round1_*.c")) == []
+    assert any("preserved existing candidate" in n for n in res["notes"])
 
 
 def test_tournament_budget_regimes_equal_prefix_and_evidence_strength(
@@ -267,6 +541,10 @@ def test_tournament_budget_regimes_equal_prefix_and_evidence_strength(
     assert out_zero.evaluation_complete is False
     assert out_zero.candidate_execs == 0
     assert out_zero.unevaluated_indices == (0, 1)
+    assert out_zero.inconclusive is True
+    assert out_zero.outcome_status == OUTCOME_INCONCLUSIVE_BUDGET
+    assert out_zero.winner_promoted is False
+    assert out_zero.winner is None
     assert all(e.evidence_strength == EVIDENCE_NONE for e in out_zero.entrants)
 
     # Regime 1: max_cand_execs == num_compiling (cap=2, 2 compiling entrants, 4 inputs) ->

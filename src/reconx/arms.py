@@ -100,7 +100,13 @@ from .tool_agents import (
     run_probes,
     select_probe_inputs,
 )
-from .tournament import TournamentInfraError, evaluate_tournament, strategies_for_k
+from .tournament import (
+    EVIDENCE_NONE,
+    OUTCOME_ALL_FAILED_COMPILE,
+    TournamentInfraError,
+    evaluate_tournament,
+    strategies_for_k,
+)
 
 # result statuses; ledger statuses map: ok/candidate_broken -> completed
 RESULT_OK = "ok"
@@ -2041,6 +2047,7 @@ def _run_arm_d(
                     oracle_cache=ctx.oracle_cache,
                     max_oracle_execs=rem_oracle,
                     max_cand_execs=rem_cand,
+                    selection_seed=ctx.seed,
                 )
             except TournamentInfraError as exc:
                 raise RuntimeError(str(exc)) from exc
@@ -2087,7 +2094,14 @@ def _run_arm_d(
             runner_up_diff = outcome.runner_up_diff_summary
             discriminator_inputs = outcome.discriminator_inputs
 
-            if win is not None and win.source is not None:
+            can_promote = (
+                outcome.winner_promoted
+                and not outcome.inconclusive
+                and win is not None
+                and win.source is not None
+                and outcome.winner_evidence_strength != EVIDENCE_NONE
+            )
+            if can_promote and win is not None and win.source is not None:
                 source = win.source
                 tag = "initial" if cur_rnd == 0 else "spec"
                 _save_candidate_source(ctx, source, cur_rnd, tag)
@@ -2101,17 +2115,68 @@ def _run_arm_d(
                     candidate is not None and candidate.ok
                 )
                 last_impl_user_msg = entrant_prompts[win.index]
-            else:
-                ctx.notes.append(
-                    f"round {cur_rnd}: no tournament entrant produced a C code block"
+                _record_c_compile_events(
+                    ctx, cur_rnd, candidate, previous_valid=prev_cand_ok
                 )
-                ctx.round_compiles[cur_rnd] = False
-
-            _record_c_compile_events(
-                ctx, cur_rnd, candidate, previous_valid=prev_cand_ok
-            )
-            if candidate is not None and candidate.ok:
-                _run_diff_and_analyze(cur_rnd)
+                if candidate is not None and candidate.ok:
+                    _run_diff_and_analyze(cur_rnd)
+            elif candidate is not None:
+                # An existing candidate already exists (e.g. from an earlier
+                # verified round) and this tournament was inconclusive or
+                # produced no promotable winner.  Preserve the existing active
+                # candidate and saved terminal artifact intact.
+                ctx.notes.append(
+                    f"round {cur_rnd}: tournament {outcome.outcome_status}; "
+                    "preserved existing candidate"
+                )
+                if outcome.outcome_status == OUTCOME_ALL_FAILED_COMPILE:
+                    broken_ent = next(
+                        (
+                            outcome.entrants[i]
+                            for i in outcome.rankings
+                            if outcome.entrants[i].candidate is not None
+                        ),
+                        None,
+                    )
+                    if broken_ent is not None:
+                        _record_c_compile_events(
+                            ctx, cur_rnd, broken_ent.candidate, previous_valid=prev_cand_ok
+                        )
+            elif outcome.outcome_status == OUTCOME_ALL_FAILED_COMPILE:
+                # Round 0 with no pre-existing candidate and all entrants failing
+                # compilation: record the broken draft for REPAIR_COMPILE without
+                # treating it as a tournament winner.
+                broken_ent = next(
+                    (
+                        outcome.entrants[i]
+                        for i in outcome.rankings
+                        if outcome.entrants[i].source is not None
+                    ),
+                    None,
+                )
+                if broken_ent is not None and broken_ent.source is not None:
+                    source = broken_ent.source
+                    tag = "initial" if cur_rnd == 0 else "spec"
+                    _save_candidate_source(ctx, source, cur_rnd, tag)
+                    candidate = broken_ent.candidate
+                    compile_error = broken_ent.compile_stderr or "compile failed"
+                    ctx.round_compiles[cur_rnd] = False
+                    last_impl_user_msg = entrant_prompts[broken_ent.index]
+                    _record_c_compile_events(
+                        ctx, cur_rnd, candidate, previous_valid=False
+                    )
+                else:
+                    ctx.notes.append(
+                        f"round {cur_rnd}: no tournament entrant produced a C code block"
+                    )
+                    ctx.round_compiles[cur_rnd] = False
+            else:
+                # Inconclusive tournament with no pre-existing candidate: refuse
+                # to promote any unevaluated entrant (evidence_strength == "none").
+                ctx.notes.append(
+                    f"round {cur_rnd}: tournament inconclusive "
+                    f"({outcome.outcome_status}); no unevaluated candidate promoted"
+                )
 
         elif decision.action == ACTION_REPAIR_COMPILE:
             repair_attempts_this_round += 1

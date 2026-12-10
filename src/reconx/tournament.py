@@ -49,6 +49,11 @@ EVIDENCE_FULL = "full"
 EVIDENCE_PARTIAL = "partial"
 EVIDENCE_NONE = "none"
 
+OUTCOME_VERIFIED_WINNER = "verified_winner"
+OUTCOME_INCONCLUSIVE_BUDGET = "inconclusive_insufficient_budget"
+OUTCOME_ALL_FAILED_COMPILE = "all_failed_compile"
+OUTCOME_ALL_EVALUATED_FALSIFIED = "all_evaluated_falsified"
+
 CANDIDATE_STRATEGIES = (
     "spec_strict",
     "defensive_boundary",
@@ -80,6 +85,19 @@ def _code_hashes(source: str | None) -> tuple[str, str]:
     norm = "\n".join(ln.strip() for ln in source.splitlines() if ln.strip())
     norm_sha = hashlib.sha256(norm.encode("utf-8")).hexdigest()
     return code_sha, norm_sha
+
+
+def _subset_priority_hash(
+    selection_seed: int | str,
+    tournament_id: str,
+    code_sha256: str,
+    normalized_code_sha256: str,
+) -> str:
+    """Order-independent priority digest salted by ``(selection_seed, tournament_id)``."""
+    payload = (
+        f"{selection_seed}:{tournament_id}:{code_sha256}:{normalized_code_sha256}"
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _evidence_strength(compiles: bool, evaluated_count: int, bank_size: int) -> str:
@@ -120,27 +138,22 @@ class TournamentEntrant:
         return self.total_inputs
 
     def rank_key(self) -> tuple[int, int, float, int, int, int, int, int, int, int]:
-        """Higher tuple value wins deterministically.
+        """Higher tuple value wins deterministically among evaluated candidates.
 
-        Compilable entrants are compared primarily by pass rate and evaluated
-        input parity.  When an extreme shared execution cap (``max_cand_execs <
-        num_compiling``) leaves an entrant unevaluated (``total_inputs == 0``),
-        an unfalsified compiling entrant (tier 1) ranks below any entrant with
-        verified passes (tier 2) and above an entrant that was evaluated and
-        achieved 0% passes (tier 0, provably falsified).  Distinct sources of
-        equal size tie-break order-independently by ``code_sha256`` before
-        falling back to ``-index`` for byte-identical duplicates.
+        Entrants with ``evidence_strength == "none"`` (``total_inputs == 0``)
+        receive ``eval_tier = 0`` and are never eligible for promotion as a
+        verified tournament winner.  Distinct sources of equal size tie-break
+        order-independently by ``code_sha256`` before falling back to ``-index``
+        for byte-identical duplicates.
         """
         effective_size = self.source_bytes if self.source is not None else 10**9
         hash_tie = int(self.code_sha256[:15], 16) if self.code_sha256 else 10**18
-        if not self.compiles:
+        if not self.compiles or self.total_inputs <= 0:
             eval_tier = 0
-        elif self.total_inputs > 0 and self.pass_count > 0:
+        elif self.pass_count > 0:
             eval_tier = 2
-        elif self.total_inputs == 0:
-            eval_tier = 1
         else:
-            eval_tier = 0
+            eval_tier = 1
         return (
             1 if self.compiles else 0,
             eval_tier,
@@ -199,12 +212,23 @@ class TournamentOutcome:
     allocation_policy: str = ALLOC_EQUAL_PREFIX
     evaluation_complete: bool = True
     unevaluated_indices: tuple[int, ...] = ()
+    inconclusive: bool = False
+    outcome_status: str = OUTCOME_VERIFIED_WINNER
+    winner_promoted: bool = True
+    selection_seed: int | str = 0
 
     @property
     def winner(self) -> TournamentEntrant | None:
         if self.winner_index is None:
             return None
         return self.entrants[self.winner_index]
+
+    @property
+    def winner_evidence_strength(self) -> str:
+        win = self.winner
+        if win is None:
+            return EVIDENCE_NONE
+        return win.evidence_strength
 
     @property
     def runner_up(self) -> TournamentEntrant | None:
@@ -224,6 +248,10 @@ class TournamentOutcome:
             "allocation_policy": self.allocation_policy,
             "evaluation_complete": self.evaluation_complete,
             "unevaluated_indices": list(self.unevaluated_indices),
+            "inconclusive": self.inconclusive,
+            "outcome_status": self.outcome_status,
+            "winner_promoted": self.winner_promoted,
+            "selection_seed": self.selection_seed,
             "rankings": list(self.rankings),
             "winner_index": self.winner_index,
             "winner_strategy": win.strategy if win is not None else None,
@@ -231,9 +259,7 @@ class TournamentOutcome:
             "winner_pass_count": win.pass_count if win is not None else 0,
             "winner_pass_rate": win.pass_rate if win is not None else 0.0,
             "winner_evaluated_count": win.evaluated_count if win is not None else 0,
-            "winner_evidence_strength": (
-                win.evidence_strength if win is not None else EVIDENCE_NONE
-            ),
+            "winner_evidence_strength": self.winner_evidence_strength,
             "runner_up_index": self.runner_up_index,
             "eval_inputs": self.eval_inputs_count,
             "oracle_execs": self.oracle_execs,
@@ -271,13 +297,14 @@ def evaluate_tournament(
     oracle: TargetOracle,
     limits: ProcessLimits,
     workdir: Path,
-    tournament_id: str,
+    tournament_id: str = "",
     step: int,
     round_no: int,
     cc: str = "gcc",
     oracle_cache: dict[bytes, Observation] | None = None,
     max_oracle_execs: int | None = None,
     max_cand_execs: int | None = None,
+    selection_seed: int | str = 0,
 ) -> TournamentOutcome:
     """Compile, evaluate via ``run_observed``, and rank $K$ candidate sources."""
     if not entrants_spec:
@@ -366,6 +393,12 @@ def evaluate_tournament(
                 ordered_compiling = sorted(
                     compiling_indices,
                     key=lambda c_idx: (
+                        _subset_priority_hash(
+                            selection_seed,
+                            tournament_id,
+                            hashes_by_idx[c_idx][0],
+                            hashes_by_idx[c_idx][1],
+                        ),
                         hashes_by_idx[c_idx][0],
                         hashes_by_idx[c_idx][1],
                         c_idx,
@@ -495,18 +528,59 @@ def evaluate_tournament(
         )
     )
 
-    ranked_indices = tuple(
-        e.index for e in sorted(entrants, key=lambda e: e.rank_key(), reverse=True)
-    )
-    top = entrants[ranked_indices[0]]
-    winner_index = top.index if top.source is not None else None
-    runner_up_index = (
-        ranked_indices[1]
-        if len(ranked_indices) >= 2 and entrants[ranked_indices[1]].source is not None
-        else None
-    )
+    ranked_entrants = sorted(entrants, key=lambda e: e.rank_key(), reverse=True)
+    ranked_indices = tuple(e.index for e in ranked_entrants)
 
-    winner_cexs = top.counterexamples if winner_index is not None else ()
+    # Strict promotion policy: an entrant with evidence_strength == "none"
+    # (evaluated_count == 0) is NEVER selected or promoted as a winner.
+    evaluated_compiling = [
+        e
+        for e in ranked_entrants
+        if e.compiles and e.source is not None and e.evidence_strength != EVIDENCE_NONE
+    ]
+    if num_compiling == 0:
+        inconclusive = False
+        outcome_status = OUTCOME_ALL_FAILED_COMPILE
+        winner_promoted = False
+        winner_index = None
+    elif not evaluated_compiling:
+        inconclusive = True
+        outcome_status = OUTCOME_INCONCLUSIVE_BUDGET
+        winner_promoted = False
+        winner_index = None
+    elif any(e.pass_count > 0 for e in evaluated_compiling):
+        best = evaluated_compiling[0]
+        inconclusive = False
+        outcome_status = OUTCOME_VERIFIED_WINNER
+        winner_promoted = True
+        winner_index = best.index
+    elif unevaluated_indices:
+        # All evaluated entrants were falsified (0 passes), while at least one
+        # compiling competitor could not be evaluated due to budget exhaustion.
+        # Refuse to promote either the falsified entrant or the unevaluated one.
+        inconclusive = True
+        outcome_status = OUTCOME_INCONCLUSIVE_BUDGET
+        winner_promoted = False
+        winner_index = None
+    else:
+        # Every compiling entrant was evaluated (evidence_strength != "none")
+        # and all achieved 0 passes.
+        best = evaluated_compiling[0]
+        inconclusive = False
+        outcome_status = OUTCOME_ALL_EVALUATED_FALSIFIED
+        winner_promoted = True
+        winner_index = best.index
+
+    runner_up_index: int | None = None
+    if winner_index is not None:
+        for e in evaluated_compiling:
+            if e.index != winner_index:
+                runner_up_index = e.index
+                break
+
+    winner_cexs = (
+        entrants[winner_index].counterexamples if winner_index is not None else ()
+    )
     winner_diff = analyze_counterexamples(winner_cexs)
 
     distinct_runner_up: list[Counterexample] = []
@@ -546,4 +620,8 @@ def evaluate_tournament(
         allocation_policy=allocation_policy,
         evaluation_complete=evaluation_complete,
         unevaluated_indices=unevaluated_indices,
+        inconclusive=inconclusive,
+        outcome_status=outcome_status,
+        winner_promoted=winner_promoted,
+        selection_seed=selection_seed,
     )
