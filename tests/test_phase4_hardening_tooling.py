@@ -1,12 +1,16 @@
 """Phase 4 regression, deep RE/fuzz tooling, controlled CTAP ablation, and docs parity tests.
 
 Covers:
-1. Tournament Fairness Under Shared Candidate-Execution Caps:
-   - Equal per-entrant quota under tight ``max_cand_execs`` (``cap=2``) so
-     Entrant 0 cannot starve Entrant 1.
-   - Extreme sub-quota ``cap=1`` fairness on ``rld`` (falsified 0%-pass Entrant 0
-     cannot beat unfalsified Entrant 1 by starvation; verified 100%-pass
-     Entrant 0 still wins).
+1. Tournament Fairness, Order Independence & Evidence Strength Under Shared Caps:
+   - Order-independent sub-quota selection (``0 < max_cand_execs < num_compiling``)
+     via ``code_sha256`` so permuting ``[cand_A, cand_B]`` vs ``[cand_B, cand_A]``
+     evaluates and promotes the exact same candidate code with zero positional
+     bias, reporting ``allocation_policy == "order_independent_hash_subset"``,
+     ``evaluation_complete is False``, and ``unevaluated_indices``.
+   - Budget regimes ``max_cand_execs == 0``, ``max_cand_execs < num_compiling``,
+     ``max_cand_execs == num_compiling``, and ``max_cand_execs > num_compiling``
+     (both partial-bank and full-bank), verifying equal-prefix evaluation parity
+     and per-entrant ``evidence_strength`` (``"none"`` / ``"partial"`` / ``"full"``).
 2. Stagnation Counter & Probe Budget Guard Fixes:
    - ``stagnant_rounds`` resets to ``0`` when ``spec_version`` advances so active
      multi-round specification progress is not killed prematurely by
@@ -72,7 +76,15 @@ from reconx.tool_agents import (
     run_probes,
     select_probe_inputs,
 )
-from reconx.tournament import evaluate_tournament
+from reconx.tournament import (
+    ALLOC_EQUAL_PREFIX,
+    ALLOC_HASH_SUBSET,
+    ALLOC_ZERO_BUDGET,
+    EVIDENCE_FULL,
+    EVIDENCE_NONE,
+    EVIDENCE_PARTIAL,
+    evaluate_tournament,
+)
 from reconx.verify import REPRO_ERROR, frozen_token_budget, verify_artifacts
 
 FROZEN_MAX_TOKENS = frozen_token_budget()[0]
@@ -105,11 +117,26 @@ int main(void) {
 """
 
 
-def test_tournament_fairness_under_tight_shared_cand_exec_caps(tmp_path, built_targets):
+def _variant_with_hash_order(
+    src_a: str, src_b: str, *, want_a_lower_hash: bool
+) -> tuple[str, str]:
+    """Deterministically salt ``src_a`` comment so sha256(a) < sha256(b) (or >)."""
+    import hashlib
+
+    sha_b = hashlib.sha256(src_b.encode("utf-8")).hexdigest()
+    for nonce in range(512):
+        candidate_a = f"/* nonce={nonce:03d} */\n{src_a}"
+        sha_a = hashlib.sha256(candidate_a.encode("utf-8")).hexdigest()
+        if want_a_lower_hash and sha_a < sha_b:
+            return candidate_a, src_b
+        if not want_a_lower_hash and sha_a > sha_b:
+            return candidate_a, src_b
+    raise AssertionError("unreachable: failed to find hash ordering nonce")
+
+
+def test_tournament_order_independent_subquota_allocation_cap1(tmp_path, built_targets):
     limits = ProcessLimits(timeout_s=2.0, mem_mb=256, out_cap_bytes=65536)
     oracle = load_oracle("rld", limits, DEFAULT_BIN_DIR)
-    # Confirm empty input produces empty stdout + exit 0 on rld so _EMPTY_OK_RLD_C
-    # passes ev0 while _BUGGY_C fails ev0.
     o_empty = oracle.observe(b"")
     assert o_empty.exit_code == 0 and o_empty.stdout == b""
 
@@ -120,63 +147,201 @@ def test_tournament_fairness_under_tight_shared_cand_exec_caps(tmp_path, built_t
         ("rld#obs0003", b"\x01Z"),
     ]
 
-    # Case 1: max_cand_execs=2 across 2 compiling entrants and 4 inputs.
-    # Fair allocation gives 1 input (ev0) to Entrant 0 AND 1 input (ev0) to Entrant 1,
-    # preventing Entrant 0 from consuming both executions and starving Entrant 1.
-    out_cap2 = evaluate_tournament(
-        [("spec_strict", _BUGGY_C), ("defensive_boundary", _EMPTY_OK_RLD_C)],
+    # Sub-case A: lower-hash candidate is BUGGY (gets the 1 execution, fails 0/1 ->
+    # falsified), higher-hash candidate is OK (unevaluated 0/0 -> unfalsified).
+    # Reversing [buggy, ok] <-> [ok, buggy] must evaluate the exact same buggy code
+    # and promote the exact same unfalsified ok code in BOTH orders!
+    buggy_low, ok_high = _variant_with_hash_order(
+        _BUGGY_C, _EMPTY_OK_RLD_C, want_a_lower_hash=True
+    )
+    out_ab = evaluate_tournament(
+        [("spec_strict", buggy_low), ("defensive_boundary", ok_high)],
         eval_bank,
         oracle=oracle,
         limits=limits,
-        workdir=tmp_path / "tourn_cap2",
-        tournament_id="rld#tourn_cap2",
+        workdir=tmp_path / "cap1_fail_ab",
+        tournament_id="rld#cap1_fail_ab",
+        step=1,
+        round_no=0,
+        max_cand_execs=1,
+    )
+    out_ba = evaluate_tournament(
+        [("defensive_boundary", ok_high), ("spec_strict", buggy_low)],
+        eval_bank,
+        oracle=oracle,
+        limits=limits,
+        workdir=tmp_path / "cap1_fail_ba",
+        tournament_id="rld#cap1_fail_ba",
+        step=2,
+        round_no=0,
+        max_cand_execs=1,
+    )
+    for out, expected_uneval, expected_win_idx in ((out_ab, (1,), 1), (out_ba, (0,), 0)):
+        assert out.allocation_policy == ALLOC_HASH_SUBSET
+        assert out.evaluation_complete is False
+        assert out.candidate_execs == 1
+        assert out.unevaluated_indices == expected_uneval
+        d = out.as_dict()
+        assert d["allocation_policy"] == ALLOC_HASH_SUBSET
+        assert d["evaluation_complete"] is False
+        assert d["unevaluated_indices"] == list(expected_uneval)
+        assert d["winner_evidence_strength"] == EVIDENCE_NONE
+        assert out.winner_index == expected_win_idx
+        assert out.winner is not None and out.winner.source == ok_high
+
+    eval_ent_ab = next(e for e in out_ab.entrants if e.evaluated_count == 1)
+    eval_ent_ba = next(e for e in out_ba.entrants if e.evaluated_count == 1)
+    assert eval_ent_ab.code_sha256 == eval_ent_ba.code_sha256
+    assert eval_ent_ab.evidence_strength == EVIDENCE_PARTIAL
+    assert out_ab.winner.code_sha256 == out_ba.winner.code_sha256
+
+    # Sub-case B: lower-hash candidate is OK (gets the 1 execution, passes 1/1 with
+    # partial evidence), higher-hash candidate is BUGGY (unevaluated 0/0).
+    # Reversing [ok, buggy] <-> [buggy, ok] must evaluate and promote ok_low in BOTH orders!
+    ok_low, buggy_high = _variant_with_hash_order(
+        _EMPTY_OK_RLD_C, _BUGGY_C, want_a_lower_hash=True
+    )
+    pass_ab = evaluate_tournament(
+        [("spec_strict", ok_low), ("defensive_boundary", buggy_high)],
+        eval_bank,
+        oracle=oracle,
+        limits=limits,
+        workdir=tmp_path / "cap1_pass_ab",
+        tournament_id="rld#cap1_pass_ab",
         step=3,
         round_no=0,
-        max_cand_execs=2,
+        max_cand_execs=1,
     )
-    assert out_cap2.candidate_execs == 2
-    assert out_cap2.entrants[0].evaluated_count == 1
-    assert out_cap2.entrants[1].evaluated_count == 1
-    assert out_cap2.entrants[0].pass_count == 0
-    assert out_cap2.entrants[1].pass_count == 1
-    assert out_cap2.winner_index == 1
-
-    # Case 2a (rld cap=1 starvation regression): Entrant 0 runs 1 input and FAILS (0/1,
-    # provably falsified), while Entrant 1 gets 0 executions due to cap=1.
-    # Falsified 0%-pass Entrant 0 must NOT beat unfalsified Entrant 1.
-    out_cap1_fail = evaluate_tournament(
-        [("spec_strict", _BUGGY_C), ("defensive_boundary", _EMPTY_OK_RLD_C)],
+    pass_ba = evaluate_tournament(
+        [("defensive_boundary", buggy_high), ("spec_strict", ok_low)],
         eval_bank,
         oracle=oracle,
         limits=limits,
-        workdir=tmp_path / "tourn_cap1_fail",
-        tournament_id="rld#tourn_cap1_fail",
+        workdir=tmp_path / "cap1_pass_ba",
+        tournament_id="rld#cap1_pass_ba",
         step=4,
         round_no=0,
         max_cand_execs=1,
     )
-    assert out_cap1_fail.candidate_execs == 1
-    assert out_cap1_fail.entrants[0].evaluated_count == 1
-    assert out_cap1_fail.entrants[0].pass_count == 0
-    assert out_cap1_fail.entrants[1].evaluated_count == 0
-    assert out_cap1_fail.winner_index == 1
+    assert pass_ab.winner is not None and pass_ba.winner is not None
+    assert pass_ab.winner.code_sha256 == pass_ba.winner.code_sha256
+    assert pass_ab.winner.source == ok_low
+    assert pass_ab.winner.evidence_strength == EVIDENCE_PARTIAL
+    assert pass_ba.winner.evidence_strength == EVIDENCE_PARTIAL
+    assert pass_ab.unevaluated_indices == (1,)
+    assert pass_ba.unevaluated_indices == (0,)
 
-    # Case 2b (rld cap=1 positive verification): Entrant 0 runs 1 input and PASSES (1/1,
-    # 100% verified pass rate), beating unevaluated Entrant 1.
-    out_cap1_pass = evaluate_tournament(
-        [("spec_strict", _EMPTY_OK_RLD_C), ("defensive_boundary", _BUGGY_C)],
+
+def test_tournament_budget_regimes_equal_prefix_and_evidence_strength(
+    tmp_path, built_targets
+):
+    limits = ProcessLimits(timeout_s=2.0, mem_mb=256, out_cap_bytes=65536)
+    oracle = load_oracle("rld", limits, DEFAULT_BIN_DIR)
+    # Use 4 literal-run rld inputs where full passthrough passes 4/4 while _EMPTY_OK_RLD_C
+    # passes b"" and 1-byte output? Wait: on b"\x01A" (2 bytes), _EMPTY_OK_RLD_C only outputs
+    # 1 byte (fails!), whereas passthrough outputs all bytes (passes 4/4!).
+    passthrough_c = (
+        "#include <stdio.h>\n"
+        "int main(void) { int c; while ((c = getchar()) != EOF) putchar(c); return 0; }\n"
+    )
+    eval_bank = [
+        ("rld#obs0000", b""),
+        ("rld#obs0001", b"\x01A"),
+        ("rld#obs0002", b"\x02B"),
+        ("rld#obs0003", b"\x03C"),
+    ]
+
+    # Regime 0: max_cand_execs == 0 -> zero_budget_unverified, evidence_strength == "none"
+    out_zero = evaluate_tournament(
+        [("spec_strict", _BUGGY_C), ("defensive_boundary", passthrough_c)],
         eval_bank,
         oracle=oracle,
         limits=limits,
-        workdir=tmp_path / "tourn_cap1_pass",
-        tournament_id="rld#tourn_cap1_pass",
-        step=5,
+        workdir=tmp_path / "tourn_cap0",
+        tournament_id="rld#tourn_cap0",
+        step=1,
         round_no=0,
-        max_cand_execs=1,
+        max_cand_execs=0,
     )
-    assert out_cap1_pass.candidate_execs == 1
-    assert out_cap1_pass.entrants[0].pass_count == 1
-    assert out_cap1_pass.winner_index == 0
+    assert out_zero.allocation_policy == ALLOC_ZERO_BUDGET
+    assert out_zero.evaluation_complete is False
+    assert out_zero.candidate_execs == 0
+    assert out_zero.unevaluated_indices == (0, 1)
+    assert all(e.evidence_strength == EVIDENCE_NONE for e in out_zero.entrants)
+
+    # Regime 1: max_cand_execs == num_compiling (cap=2, 2 compiling entrants, 4 inputs) ->
+    # equal_prefix_quota (1 input each), evaluation_complete=False, evidence_strength="partial"
+    out_eq = evaluate_tournament(
+        [("spec_strict", _BUGGY_C), ("defensive_boundary", passthrough_c)],
+        eval_bank,
+        oracle=oracle,
+        limits=limits,
+        workdir=tmp_path / "tourn_cap_eq",
+        tournament_id="rld#tourn_cap_eq",
+        step=2,
+        round_no=0,
+        max_cand_execs=2,
+    )
+    assert out_eq.allocation_policy == ALLOC_EQUAL_PREFIX
+    assert out_eq.evaluation_complete is False
+    assert out_eq.unevaluated_indices == ()
+    assert out_eq.candidate_execs == 2
+    assert [e.evaluated_count for e in out_eq.entrants] == [1, 1]
+    assert [e.evidence_strength for e in out_eq.entrants] == [
+        EVIDENCE_PARTIAL,
+        EVIDENCE_PARTIAL,
+    ]
+    assert out_eq.winner_index == 1
+    assert out_eq.as_dict()["winner_evidence_strength"] == EVIDENCE_PARTIAL
+
+    # Regime 2: max_cand_execs > num_compiling with remainder (cap=5, 2 compiling, 4 inputs) ->
+    # equal_quota = 5 // 2 = 2 inputs each (4 total execs; remainder 1 is NOT given to
+    # Entrant 0, preserving identical prefix parity), evidence_strength="partial"
+    out_partial_gt = evaluate_tournament(
+        [("spec_strict", _EMPTY_OK_RLD_C), ("defensive_boundary", passthrough_c)],
+        eval_bank,
+        oracle=oracle,
+        limits=limits,
+        workdir=tmp_path / "tourn_cap5",
+        tournament_id="rld#tourn_cap5",
+        step=3,
+        round_no=0,
+        max_cand_execs=5,
+    )
+    assert out_partial_gt.allocation_policy == ALLOC_EQUAL_PREFIX
+    assert out_partial_gt.evaluation_complete is False
+    assert out_partial_gt.unevaluated_indices == ()
+    assert out_partial_gt.candidate_execs == 4
+    assert [e.evaluated_count for e in out_partial_gt.entrants] == [2, 2]
+    assert out_partial_gt.entrants[0].pass_count == 1  # passes b"", fails b"\x01A"
+    assert out_partial_gt.entrants[1].pass_count == 2  # passes both
+    assert out_partial_gt.winner_index == 1
+    assert out_partial_gt.winner.evidence_strength == EVIDENCE_PARTIAL
+
+    # Regime 3: max_cand_execs >= num_compiling * len(eval_bank) (cap=8, 2 compiling, 4 inputs) ->
+    # evaluation_complete=True, evidence_strength="full"
+    out_full = evaluate_tournament(
+        [("spec_strict", _EMPTY_OK_RLD_C), ("defensive_boundary", passthrough_c)],
+        eval_bank,
+        oracle=oracle,
+        limits=limits,
+        workdir=tmp_path / "tourn_cap8",
+        tournament_id="rld#tourn_cap8",
+        step=4,
+        round_no=0,
+        max_cand_execs=8,
+    )
+    assert out_full.allocation_policy == ALLOC_EQUAL_PREFIX
+    assert out_full.evaluation_complete is True
+    assert out_full.unevaluated_indices == ()
+    assert out_full.candidate_execs == 8
+    assert [e.evaluated_count for e in out_full.entrants] == [4, 4]
+    assert [e.evidence_strength for e in out_full.entrants] == [
+        EVIDENCE_FULL,
+        EVIDENCE_FULL,
+    ]
+    assert out_full.winner_index == 1
+    assert out_full.as_dict()["winner_evidence_strength"] == EVIDENCE_FULL
 
 
 # ===========================================================================

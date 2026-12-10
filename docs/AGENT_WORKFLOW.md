@@ -158,20 +158,30 @@ multi-agent arm outside the frozen confirmatory A/B/C pilot (`config/pilot.json`
 4. **Sandboxed Tool Agents & Fair Tournament (`tool_agents.py`, `tournament.py`):**
    - `INSPECT_STATIC` invokes `inspect_static` (4 MiB `max_read_bytes` cap,
      ELF/PE sections/entropy, refined `_is_sensitive_string` redacting
-     paths/secrets while preserving benign `/` tokens, `discover_re_tools`,
-     and optional `inspect_disassembly` via `run_observed`).
+     paths/secrets while preserving benign `/` tokens, `discover_re_tools`
+     checking local tool/Ghidra availability without integrating full Ghidra
+     decompilation into the execution loop, and optional `inspect_disassembly`
+     via `run_observed` for bounded static instruction statistics rather than
+     symbolic execution or formal equivalence).
    - `PROBE_DYNAMIC` invokes `select_probe_inputs` (with optional deterministic
-     seeded `generate_fuzz_probes` when `fuzz_probes_enabled=True`) and
-     `run_probes` strictly via `run_observed` (`can_probe` requires remaining
-     oracle/probe budget and zero LLM calls).
+     seeded mutation generator `generate_fuzz_probes` when
+     `fuzz_probes_enabled=True`, not coverage-guided fuzzing) and `run_probes`
+     strictly via `run_observed` (`can_probe` requires remaining oracle/probe
+     budget and zero LLM calls).
    - `REFINE_SPEC` invokes `tool_assisted_analyst_user` (`analyst` LLM role)
      with Phase 1 hardened JSON delta parsing (`recon-delta-v2`).
    - `IMPLEMENT_CANDIDATES` dispatches $K$ strategy-diverse `implementer` calls
-     into `evaluate_tournament`, which allocates `max_cand_execs` fairly across
-     compiling entrants and ranks by compilation, evaluation tier, pass rate,
-     evaluated-input parity, zero faults, and source byte size.
+     into `evaluate_tournament`, which allocates `max_cand_execs` via
+     equal-prefix quota (or order-independent `code_sha256` subset selection
+     when `0 < max_cand_execs < num_compiling`), records `allocation_policy`,
+     `evaluation_complete`, `unevaluated_indices`, and per-entrant
+     `evidence_strength` (`"full"` / `"partial"` / `"none"`), and ranks
+     deterministically by compilation, evaluation tier, pass rate,
+     evaluated-input parity, zero faults, source byte size, and `code_sha256`.
    - `REPAIR_COMPILE` dispatches targeted `implementer_repair` compiler-error
      recovery.
+   - `NON-EXPERIMENTAL` mock ablation (`reconx ablate-ctap --backend mock`)
+     validates engineering invariants only, never empirical CTAP superiority.
 
 ---
 

@@ -1277,21 +1277,29 @@ no env. `target_binaries`. `preregistration`: SHA-256 +
     strings filtered by `_is_sensitive_string` (redacting target names,
     filesystem/repo paths, and secret tokens while preserving benign `/`
     protocol strings such as `HTTP/1.1` or `a/b`), plus path-free
-    `discover_re_tools()` (`objdump`, `rizin`, `ghidra`) and optional
-    `inspect_disassembly()` (`objdump -d --no-show-raw-insn` or `rizin`,
-    executed strictly via `observe.run_observed`).
+    `discover_re_tools()` (`objdump`, `rizin`, `ghidra` — checks Ghidra
+    availability only without integrating full Ghidra decompilation into the
+    execution loop) and optional `inspect_disassembly()` (`objdump -d
+    --no-show-raw-insn` or `rizin`, executed strictly via `observe.run_observed`
+    for bounded static instruction statistics, not symbolic execution or formal
+    equivalence).
   - `select_probe_inputs`, `generate_fuzz_probes`, `run_probes`: deterministic
-    targeted probe selection plus seeded black-box mutation fuzzing (bit/byte
-    flips, boundary integers/length mismatches, delimiter/key-value mutations),
-    executed exclusively via `observe.run_observed`.
+    targeted probe selection plus a deterministic seeded black-box mutation
+    generator (`generate_fuzz_probes`, not coverage-guided fuzzing), executed
+    exclusively via `observe.run_observed`.
   - `analyze_counterexamples`: deterministic failure-mode clustering and first
     byte-divergence offset summaries.
 - **`tournament.py` (`TOURNAMENT_VERSION="recon-tournament-v1"`):**
   - `evaluate_tournament`: compiles $K$ strategy-diverse candidates (failing
     closed via `TournamentInfraError` on toolchain `infra_error`), allocates
-    `max_cand_execs` fairly across all compiling entrants (preventing Entrant 0
-    starvation), and ranks deterministically by compilation, evaluation tier,
-    `pass_rate`, `evaluated_count` parity, zero faults, and C source byte size.
+    `max_cand_execs` via equal-prefix quota when `max_cand_execs >=
+    num_compiling` or order-independent `code_sha256` subset selection when
+    `0 < max_cand_execs < num_compiling` (zero positional bias), records
+    `allocation_policy`, `evaluation_complete`, `unevaluated_indices`, and
+    per-entrant `evidence_strength` (`"full"` / `"partial"` / `"none"`), and
+    ranks deterministically by compilation, evaluation tier, `pass_rate`,
+    `evaluated_count` parity, zero faults, C source byte size, and
+    `code_sha256`.
 
 ### 3.17 Phase 3 CTAP Core, Agent Runtime & Planner Arbitration — `src/reconx/action_pool.py`, `src/reconx/agent_runtime.py`, `src/reconx/planner.py`
 
@@ -1327,7 +1335,8 @@ no env. `target_binaries`. `preregistration`: SHA-256 +
   byte-disjoint splits, running full `eval`, `report`, and `verify_artifacts`
   on both conditions and emitting `ablation_report.json` + `ablation_report.md`
   with strict separation between `engineering_correctness` and
-  `empirical_observations` (`NON-EXPERIMENTAL` when run on `mock`).
+  `empirical_observations` (`NON-EXPERIMENTAL` mock runs validate engineering
+  invariants only, never empirical CTAP superiority).
 
 ---
 

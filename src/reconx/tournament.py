@@ -22,6 +22,7 @@ strategy-diverse candidate implementations compete on an equal footing:
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +40,14 @@ from .tool_agents import (
 )
 
 TOURNAMENT_VERSION = "recon-tournament-v1"
+
+ALLOC_EQUAL_PREFIX = "equal_prefix_quota"
+ALLOC_HASH_SUBSET = "order_independent_hash_subset"
+ALLOC_ZERO_BUDGET = "zero_budget_unverified"
+
+EVIDENCE_FULL = "full"
+EVIDENCE_PARTIAL = "partial"
+EVIDENCE_NONE = "none"
 
 CANDIDATE_STRATEGIES = (
     "spec_strict",
@@ -63,6 +72,24 @@ def strategies_for_k(k: int) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _code_hashes(source: str | None) -> tuple[str, str]:
+    """Return ``(code_sha256, normalized_code_sha256)`` for order-independent keys."""
+    if source is None:
+        return "", ""
+    code_sha = hashlib.sha256(source.encode("utf-8")).hexdigest()
+    norm = "\n".join(ln.strip() for ln in source.splitlines() if ln.strip())
+    norm_sha = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+    return code_sha, norm_sha
+
+
+def _evidence_strength(compiles: bool, evaluated_count: int, bank_size: int) -> str:
+    if not compiles or evaluated_count <= 0:
+        return EVIDENCE_NONE
+    if bank_size > 0 and evaluated_count >= bank_size:
+        return EVIDENCE_FULL
+    return EVIDENCE_PARTIAL
+
+
 @dataclass(frozen=True)
 class TournamentEntrant:
     index: int
@@ -81,6 +108,8 @@ class TournamentEntrant:
     output_limits: int
     source_bytes: int
     counterexamples: tuple[Counterexample, ...]
+    code_sha256: str = ""
+    evidence_strength: str = EVIDENCE_NONE
 
     @property
     def fault_count(self) -> int:
@@ -90,7 +119,7 @@ class TournamentEntrant:
     def evaluated_count(self) -> int:
         return self.total_inputs
 
-    def rank_key(self) -> tuple[int, int, float, int, int, int, int, int, int]:
+    def rank_key(self) -> tuple[int, int, float, int, int, int, int, int, int, int]:
         """Higher tuple value wins deterministically.
 
         Compilable entrants are compared primarily by pass rate and evaluated
@@ -98,9 +127,12 @@ class TournamentEntrant:
         num_compiling``) leaves an entrant unevaluated (``total_inputs == 0``),
         an unfalsified compiling entrant (tier 1) ranks below any entrant with
         verified passes (tier 2) and above an entrant that was evaluated and
-        achieved 0% passes (tier 0, provably falsified).
+        achieved 0% passes (tier 0, provably falsified).  Distinct sources of
+        equal size tie-break order-independently by ``code_sha256`` before
+        falling back to ``-index`` for byte-identical duplicates.
         """
         effective_size = self.source_bytes if self.source is not None else 10**9
+        hash_tie = int(self.code_sha256[:15], 16) if self.code_sha256 else 10**18
         if not self.compiles:
             eval_tier = 0
         elif self.total_inputs > 0 and self.pass_count > 0:
@@ -118,6 +150,7 @@ class TournamentEntrant:
             1 if self.fault_count == 0 else 0,
             -self.fault_count,
             -effective_size,
+            -hash_tie,
             -self.index,
         )
 
@@ -127,12 +160,14 @@ class TournamentEntrant:
             "rank": rank,
             "strategy": self.strategy,
             "has_source": self.source is not None,
+            "code_sha256": self.code_sha256 or None,
             "compiles": self.compiles,
             "compiler_exit": self.compiler_exit,
             "pass_count": self.pass_count,
             "total_inputs": self.total_inputs,
             "evaluated_count": self.total_inputs,
             "pass_rate": self.pass_rate,
+            "evidence_strength": self.evidence_strength,
             "timeouts": self.timeouts,
             "crashes": self.crashes,
             "output_limits": self.output_limits,
@@ -161,6 +196,9 @@ class TournamentOutcome:
     runner_up_distinct_failures: tuple[Counterexample, ...]
     runner_up_diff_summary: dict[str, Any]
     discriminator_inputs: tuple[bytes, ...]
+    allocation_policy: str = ALLOC_EQUAL_PREFIX
+    evaluation_complete: bool = True
+    unevaluated_indices: tuple[int, ...] = ()
 
     @property
     def winner(self) -> TournamentEntrant | None:
@@ -183,12 +221,19 @@ class TournamentOutcome:
             "step": self.step,
             "round": self.round_no,
             "k_candidates": len(self.entrants),
+            "allocation_policy": self.allocation_policy,
+            "evaluation_complete": self.evaluation_complete,
+            "unevaluated_indices": list(self.unevaluated_indices),
             "rankings": list(self.rankings),
             "winner_index": self.winner_index,
             "winner_strategy": win.strategy if win is not None else None,
             "winner_compiles": bool(win.compiles) if win is not None else False,
             "winner_pass_count": win.pass_count if win is not None else 0,
             "winner_pass_rate": win.pass_rate if win is not None else 0.0,
+            "winner_evaluated_count": win.evaluated_count if win is not None else 0,
+            "winner_evidence_strength": (
+                win.evidence_strength if win is not None else EVIDENCE_NONE
+            ),
             "runner_up_index": self.runner_up_index,
             "eval_inputs": self.eval_inputs_count,
             "oracle_execs": self.oracle_execs,
@@ -287,31 +332,55 @@ def evaluate_tournament(
 
     # Allocate candidate execution budget fairly across all compiling entrants
     # so Entrant 0 can never starve subsequent entrants on a tight shared cap.
+    # Under sub-quota caps (0 < max_cand_execs < num_compiling), select which
+    # compiling entrants receive 1 evaluation using an order-independent hash
+    # key (code_sha256, normalized_code_sha256, index_fallback) so permuting
+    # distinct candidate inputs never changes who gets evaluated.
+    hashes_by_idx: dict[int, tuple[str, str]] = {
+        idx: _code_hashes(src) for idx, _s, src, _cand, _a in compiled
+    }
     compiling_indices = [
         idx for idx, _s, _src, cand, _a in compiled if cand is not None and cand.ok
     ]
     num_compiling = len(compiling_indices)
     quota_by_idx: dict[int, int] = {}
+    allocation_policy = ALLOC_EQUAL_PREFIX
     if num_compiling > 0 and active_bank:
         if max_cand_execs is None:
+            allocation_policy = ALLOC_EQUAL_PREFIX
             for c_idx in compiling_indices:
                 quota_by_idx[c_idx] = len(active_bank)
         elif max_cand_execs <= 0:
+            allocation_policy = ALLOC_ZERO_BUDGET
             for c_idx in compiling_indices:
                 quota_by_idx[c_idx] = 0
         else:
             equal_quota = max_cand_execs // num_compiling
             if equal_quota >= 1:
+                allocation_policy = ALLOC_EQUAL_PREFIX
                 per_entrant_cap = min(len(active_bank), equal_quota)
                 for c_idx in compiling_indices:
                     quota_by_idx[c_idx] = per_entrant_cap
             else:
-                for pos, c_idx in enumerate(compiling_indices):
-                    quota_by_idx[c_idx] = 1 if pos < max_cand_execs else 0
+                allocation_policy = ALLOC_HASH_SUBSET
+                ordered_compiling = sorted(
+                    compiling_indices,
+                    key=lambda c_idx: (
+                        hashes_by_idx[c_idx][0],
+                        hashes_by_idx[c_idx][1],
+                        c_idx,
+                    ),
+                )
+                selected_subset = set(ordered_compiling[:max_cand_execs])
+                for c_idx in compiling_indices:
+                    quota_by_idx[c_idx] = 1 if c_idx in selected_subset else 0
     else:
+        if max_cand_execs is not None and max_cand_execs <= 0 and num_compiling > 0:
+            allocation_policy = ALLOC_ZERO_BUDGET
         for c_idx in compiling_indices:
             quota_by_idx[c_idx] = 0
 
+    bank_size = len(active_bank)
     # Track per-input Observation keys across compiling entrants to detect
     # inter-candidate discriminator inputs.
     obs_keys_by_input: dict[bytes, set[tuple[Any, ...]]] = {}
@@ -319,6 +388,7 @@ def evaluate_tournament(
 
     for idx, strategy, source, cand, attempted in compiled:
         src_bytes = len(source.encode("utf-8")) if source is not None else 0
+        code_sha = hashes_by_idx[idx][0]
         if cand is None or cand.broken:
             stderr = (
                 cand.compile_stderr
@@ -343,6 +413,8 @@ def evaluate_tournament(
                     output_limits=0,
                     source_bytes=src_bytes,
                     counterexamples=(),
+                    code_sha256=code_sha,
+                    evidence_strength=EVIDENCE_NONE,
                 )
             )
             continue
@@ -388,6 +460,7 @@ def evaluate_tournament(
                 )
 
         rate = round(100.0 * passes / tested, 3) if tested > 0 else 0.0
+        strength = _evidence_strength(True, tested, bank_size)
         entrants.append(
             TournamentEntrant(
                 index=idx,
@@ -406,8 +479,21 @@ def evaluate_tournament(
                 output_limits=output_limits,
                 source_bytes=src_bytes,
                 counterexamples=tuple(mismatches),
+                code_sha256=code_sha,
+                evidence_strength=strength,
             )
         )
+
+    unevaluated_indices = tuple(
+        sorted(e.index for e in entrants if e.compiles and e.evaluated_count == 0)
+    )
+    evaluation_complete = bool(
+        num_compiling > 0
+        and bank_size == len(bank)
+        and all(
+            e.evaluated_count == bank_size for e in entrants if e.compiles
+        )
+    )
 
     ranked_indices = tuple(
         e.index for e in sorted(entrants, key=lambda e: e.rank_key(), reverse=True)
@@ -457,4 +543,7 @@ def evaluate_tournament(
         runner_up_distinct_failures=tuple(distinct_runner_up),
         runner_up_diff_summary=runner_up_diff,
         discriminator_inputs=discriminators,
+        allocation_policy=allocation_policy,
+        evaluation_complete=evaluation_complete,
+        unevaluated_indices=unevaluated_indices,
     )
