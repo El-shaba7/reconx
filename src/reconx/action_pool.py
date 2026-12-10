@@ -40,6 +40,26 @@ VALIDITY_POLICIES = (
 
 PERFORMANCE_DISABLED = "disabled"
 
+# Semantic state fields whose change invalidates a step-window action.
+# Budget/time/step counters are intentionally excluded: they always advance
+# and are freshness-neutral unless a semantic field also changes.
+MATERIAL_STATE_KEYS = (
+    "has_spec",
+    "spec_version",
+    "last_spec_state",
+    "spec_updated_since_impl",
+    "new_evidence_since_spec",
+    "has_candidate",
+    "candidate_compiles",
+    "repair_attempts_this_round",
+    "open_cex_count",
+    "dominant_failure_mode",
+    "fault_count",
+    "static_inspected",
+    "probe_batches_run",
+    "unprobed_pool_remaining",
+)
+
 _DEFINITION_KEYS: dict[str, frozenset[str]] = {
     "INSPECT_STATIC": frozenset(),
     "PROBE_DYNAMIC": frozenset({"probe_k", "focus_evidence_ids", "selection_reason"}),
@@ -140,6 +160,13 @@ def _hash16(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()[:16]
 
 
+def material_state_fingerprint(state: Mapping[str, Any] | None) -> str:
+    """Fingerprint only semantic fields that invalidate step-window actions."""
+    source = state or {}
+    payload = {key: _normalize(source.get(key)) for key in MATERIAL_STATE_KEYS}
+    return "mat-" + _hash16({"material_state": payload})
+
+
 def _tuple_of_str(values: Iterable[Any] | None, label: str) -> tuple[str, ...]:
     if values is None:
         return ()
@@ -205,6 +232,7 @@ class FreshnessContext:
     current_step: int
     current_state_version: str
     step_window: int = 2
+    current_state_fingerprint: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "current_run_id", _require_text(self.current_run_id, "current_run_id"))
@@ -215,6 +243,12 @@ class FreshnessContext:
             _require_text(self.current_state_version, "current_state_version"),
         )
         object.__setattr__(self, "step_window", _nonneg_int(self.step_window, "step_window"))
+        if self.current_state_fingerprint is not None:
+            object.__setattr__(
+                self,
+                "current_state_fingerprint",
+                _require_text(self.current_state_fingerprint, "current_state_fingerprint"),
+            )
 
 
 @dataclass(frozen=True)
@@ -273,6 +307,7 @@ class SelectionContext:
             current_step=self.step,
             current_state_version=self.state_version,
             step_window=self.step_window,
+            current_state_fingerprint=material_state_fingerprint(self.state_summary),
         )
 
 
@@ -289,6 +324,7 @@ class GenerationEvent:
     context: dict[str, Any]
     generated_at_step: int
     state_version: str
+    state_fingerprint: str | None = None
     validity_policy: str = VALIDITY_STATE_EXACT
     parent_action_ref: str | None = None
     evidence_ids: tuple[str, ...] = ()
@@ -312,6 +348,13 @@ class GenerationEvent:
             self,
             "state_version",
             _require_text(self.state_version, "state_version"),
+        )
+        object.__setattr__(
+            self,
+            "state_fingerprint",
+            _require_text(self.state_fingerprint, "state_fingerprint")
+            if self.state_fingerprint is not None
+            else material_state_fingerprint(self.context),
         )
         object.__setattr__(self, "validity_policy", _require_text(self.validity_policy, "validity_policy"))
         if self.parent_action_ref is not None:
@@ -338,6 +381,7 @@ class ActionInstance:
     parent_action_ref: str | None
     evidence_ids: tuple[str, ...]
     provenance: dict[str, Any]
+    state_fingerprint: str | None = None
     creator_active_at_publish: bool = True
 
 
@@ -449,10 +493,8 @@ def validate_definition(action_type: str, definition: Mapping[str, Any]) -> dict
 
 def _budget_allows(action_type: str, definition: Mapping[str, Any], budget: BudgetContext) -> bool:
     if action_type == "IMPLEMENT_CANDIDATES":
-        return (
-            definition["tournament_k"] <= budget.calls_remaining
-            and budget.cand_execs_remaining >= 1
-        )
+        k = int(definition["tournament_k"])
+        return k <= budget.calls_remaining and budget.cand_execs_remaining >= k
     if action_type == "PROBE_DYNAMIC":
         return definition["probe_k"] <= budget.oracle_execs_remaining
     if action_type == "REFINE_SPEC":
@@ -544,7 +586,11 @@ class ActionPool:
         if instance.validity_policy == VALIDITY_STATE_EXACT:
             return instance.state_version == freshness.current_state_version
         if instance.validity_policy == VALIDITY_STEP_WINDOW:
-            return freshness.current_step - instance.generated_at_step <= freshness.step_window
+            if freshness.current_step - instance.generated_at_step > freshness.step_window:
+                return False
+            if instance.state_fingerprint and freshness.current_state_fingerprint:
+                return instance.state_fingerprint == freshness.current_state_fingerprint
+            return True
         return instance.validity_policy == VALIDITY_RUN_SCOPED
 
     # ---- publication ------------------------------------------------------
@@ -591,6 +637,7 @@ class ActionPool:
                 "context": event.context,
                 "generated_at_step": event.generated_at_step,
                 "state_version": event.state_version,
+                "state_fingerprint": event.state_fingerprint,
                 "validity_policy": event.validity_policy,
                 "parent_action_ref": event.parent_action_ref,
                 "evidence_ids": evidence_ids,
@@ -611,6 +658,7 @@ class ActionPool:
             context=dict(event.context),
             generated_at_step=event.generated_at_step,
             state_version=event.state_version,
+            state_fingerprint=event.state_fingerprint,
             validity_policy=event.validity_policy,
             parent_action_ref=event.parent_action_ref,
             evidence_ids=evidence_ids,

@@ -316,6 +316,36 @@ def test_step_window_freshness(env):
     }
 
 
+def test_step_window_rejects_material_state_change_inside_window(env):
+    windowed = env.pool.publish(
+        event(
+            creator="agt-alpha",
+            action_type="REPAIR_COMPILE",
+            definition={},
+            step=3,
+            validity="step_window",
+            context={"candidate_compiles": False, "open_cex_count": 4},
+        ),
+        evidence_scope=env.scope,
+    )
+    same_material = context(
+        step=4,
+        state_version="v2-budget-only-change",
+        state_summary={"candidate_compiles": False, "open_cex_count": 4},
+    )
+    assert windowed.action_ref in {
+        i.action_ref for i in env.pool.available_to("agt-beta", same_material)
+    }
+    changed_material = context(
+        step=4,
+        state_version="v2-budget-only-change",
+        state_summary={"candidate_compiles": True, "open_cex_count": 4},
+    )
+    assert windowed.action_ref not in {
+        i.action_ref for i in env.pool.available_to("agt-beta", changed_material)
+    }
+
+
 def test_terminate_is_never_transferable_even_when_legal(env):
     legal = TRANSFERABLE_ACTIONS + (ACTION_TERMINATE,)
     instance = env.pool.publish(
@@ -339,7 +369,16 @@ def test_budget_enforcement_filters_unaffordable_instances(env):
     assert expensive.action_ref in {i.action_ref for i in env.pool.available_to("agt-alpha", roomy)}
 
 
-def test_ranking_is_deterministic_context_aware_and_history_free(env):
+def test_tournament_candidate_budget_must_cover_k(env):
+    inst = env.pool.publish(
+        event(creator="agt-gamma", action_type="IMPLEMENT_CANDIDATES", definition={"tournament_k": 2}),
+        evidence_scope=env.scope,
+    )
+    insufficient = context(budget=BudgetContext(calls_remaining=8, cand_execs_remaining=1))
+    assert inst.action_ref not in {i.action_ref for i in env.pool.available_to("agt-alpha", insufficient)}
+    sufficient = context(budget=BudgetContext(calls_remaining=8, cand_execs_remaining=2))
+    assert inst.action_ref in {i.action_ref for i in env.pool.available_to("agt-alpha", sufficient)}
+
     relevant = env.pool.publish(
         event(
             creator="agt-alpha",

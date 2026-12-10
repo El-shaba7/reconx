@@ -15,7 +15,12 @@ from reconx.action_pool import (
     EvidenceScope,
     GenerationEvent,
 )
-from reconx.agent_runtime import DEFAULT_AGENT_IDS, AgentRegistry, AgentRunner
+from reconx.agent_runtime import (
+    DEFAULT_AGENT_IDS,
+    AgentBudgetPolicy,
+    AgentRegistry,
+    AgentRunner,
+)
 from reconx.backend import MockBackend
 from reconx.config import ExperimentConfig
 from reconx.evaluate import evaluate_experiment
@@ -115,6 +120,33 @@ def test_agent_runner_generates_independent_actions_and_cross_adoptions():
     assert result.proposals
     assert all(p.action_ref for p in result.proposals)
     assert any(p.creator_agent_id != p.agent_id for p in result.proposals)
+
+
+def test_agent_runner_pool_growth_is_bounded():
+    registry = AgentRegistry(DEFAULT_AGENT_IDS)
+    pool = ActionPool("run-A", registry)
+    runner = AgentRunner(
+        registry,
+        budget_policy=AgentBudgetPolicy(max_instances_per_run=2, max_proposals_per_step=2),
+    )
+    result = runner.run_step(
+        pool,
+        step=3,
+        summary=_planner_state().prompt_summary(),
+        legal_actions=(
+            "PROBE_DYNAMIC",
+            "REFINE_SPEC",
+            "IMPLEMENT_CANDIDATES",
+            "REPAIR_COMPILE",
+            "TERMINATE",
+        ),
+        citable_evidence_ids=("r#obs0000", "r#obs0001"),
+        budget=BudgetContext(calls_remaining=8, oracle_execs_remaining=100, cand_execs_remaining=100),
+        evidence_scope=_scope(),
+    )
+    assert len(result.new_instances) <= 2
+    assert len(pool.instances()) <= 2
+    assert len(result.proposals) <= 2
 
 
 def test_neutral_arbitration_uses_declared_criteria_not_agent_identity():

@@ -1581,6 +1581,10 @@ def _run_arm_d(
         )
 
         legal = allowed_actions(pstate)
+        # Phase 3 intentionally does not call the Phase 2 planner LLM role in
+        # Arm D. Deterministic agents propose, neutral arbitration selects
+        # among valid proposals, and the central Planner authorizes without
+        # introducing new LLM calls or silently rewriting proposals.
         evidence_scope = EvidenceScope(
             run_id=ctx.run_id,
             known_evidence_ids=frozenset(citable_ids),

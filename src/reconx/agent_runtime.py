@@ -10,6 +10,22 @@ The runner executes this lifecycle per step:
 
 CTAP still owns publication/resolution/ranking and never selects for an agent.
 The central Planner still owns validation, arbitration, and authorization.
+
+Phase 3 budget policy (default): at most 1 generated/published action per
+agent per step, 1 evaluation and 1 selected proposal per agent per step, at
+most 16 published actions and 16 adoptions per agent per run, at most 80 CTAP
+instances per run, and at most 5 proposals per step.  With the default five
+agents and Planner's 16-step ceiling this bounds pool growth to 80 instances.
+Collective Arm D model/oracle/candidate/time budgets remain authoritative;
+agent budgets can only restrict participation.
+
+Planner model-role decision: removing the Phase 2 planner LLM role from the
+Arm D runtime path is intentional for Phase 3. Agents are deterministic and
+non-LLM; the central Planner validates/arbitrates deterministically and
+retains final authorization. This avoids new LLM calls, improves replay
+stability, and makes arbitration auditable. The existing planner-adjudication
+utilities remain available for validation tests and future explicitly budgeted
+model-assisted proposals.
 """
 
 from __future__ import annotations
@@ -30,6 +46,7 @@ from .action_pool import (
     GenerationEvent,
     RankedCandidate,
     SelectionContext,
+    material_state_fingerprint,
 )
 from .planner import (
     ACTION_IMPLEMENT_CANDIDATES,
@@ -40,6 +57,38 @@ from .planner import (
 )
 
 AGENT_RUNTIME_VERSION = "recon-agent-runtime-v1"
+
+
+@dataclass(frozen=True)
+class AgentBudgetPolicy:
+    """Explicit bounded limits for deterministic Phase 3 agent participation."""
+
+    max_generated_per_agent_per_step: int = 1
+    max_published_per_agent_per_step: int = 1
+    max_published_per_agent_per_run: int = 16
+    max_evaluations_per_agent_per_step: int = 1
+    max_selected_per_agent_per_step: int = 1
+    max_adoptions_per_agent_per_run: int = 16
+    max_instances_per_run: int = 80
+    max_proposals_per_step: int = 5
+
+    def __post_init__(self) -> None:
+        for name in (
+            "max_generated_per_agent_per_step",
+            "max_published_per_agent_per_step",
+            "max_published_per_agent_per_run",
+            "max_evaluations_per_agent_per_step",
+            "max_selected_per_agent_per_step",
+            "max_adoptions_per_agent_per_run",
+            "max_instances_per_run",
+            "max_proposals_per_step",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+
+
+DEFAULT_AGENT_BUDGET_POLICY = AgentBudgetPolicy()
 
 DEFAULT_AGENT_IDS: tuple[str, ...] = (
     "agt-static",
@@ -170,6 +219,7 @@ class _DeterministicAgentPolicy:
                     },
                     generated_at_step=obs.step,
                     state_version=obs.state_version,
+                    state_fingerprint=material_state_fingerprint(obs.state_summary),
                     validity_policy="step_window",
                     evidence_ids=tuple(obs.citable_evidence_ids[:2]),
                     provenance={"version": AGENT_RUNTIME_VERSION, "step": obs.step},
@@ -356,13 +406,17 @@ class AgentRunner:
         self,
         registry: AgentRegistry,
         policies: Sequence[_DeterministicAgentPolicy] | None = None,
+        budget_policy: AgentBudgetPolicy | None = None,
     ) -> None:
         self.registry = registry
         self.policies = tuple(policies or default_policies())
+        self.budget_policy = budget_policy or DEFAULT_AGENT_BUDGET_POLICY
         known = {policy.agent_id for policy in self.policies}
         unknown = [aid for aid in known if aid not in registry.ids]
         if unknown:
             raise ValueError(f"policies reference unknown agent ids: {sorted(unknown)}")
+        self._published_per_agent: dict[str, int] = {}
+        self._adoptions_per_agent: dict[str, int] = {}
 
     def run_step(
         self,
@@ -403,8 +457,22 @@ class AgentRunner:
             )
             observed = policy.observe(observation)
             drafts = policy.generate(observed)
+            generated_this_step = 0
+            published_this_step = 0
             for draft in drafts:
-                new_instances.append(pool.publish(draft, evidence_scope=evidence_scope))
+                if generated_this_step >= self.budget_policy.max_generated_per_agent_per_step:
+                    break
+                if self._published_per_agent.get(agent_id, 0) >= self.budget_policy.max_published_per_agent_per_run:
+                    break
+                if len(pool.instances()) >= self.budget_policy.max_instances_per_run:
+                    break
+                generated_this_step += 1
+                if published_this_step >= self.budget_policy.max_published_per_agent_per_step:
+                    continue
+                instance = pool.publish(draft, evidence_scope=evidence_scope)
+                published_this_step += 1
+                self._published_per_agent[agent_id] = self._published_per_agent.get(agent_id, 0) + 1
+                new_instances.append(instance)
 
         selection_context = SelectionContext(
             run_id=pool.run_id,
@@ -433,9 +501,17 @@ class AgentRunner:
                 recent_actions=tuple(recent_actions),
                 recent_refs=tuple(recent_refs),
             )
+            if len(proposals) >= self.budget_policy.max_proposals_per_step:
+                break
+            evaluated = 0
+            if evaluated >= self.budget_policy.max_evaluations_per_agent_per_step:
+                continue
+            evaluated += 1
             ranked = pool.rank(agent_id, selection_context)
             selected = policy.evaluate(policy.observe(observation), ranked)
             if selected is None:
+                continue
+            if self._adoptions_per_agent.get(agent_id, 0) >= self.budget_policy.max_adoptions_per_agent_per_run:
                 continue
             candidate, criteria = selected
             intent = pool.request_adoption(
@@ -444,6 +520,7 @@ class AgentRunner:
                 context=selection_context,
                 rationale=str(criteria["rationale"]),
             )
+            self._adoptions_per_agent[agent_id] = self._adoptions_per_agent.get(agent_id, 0) + 1
             proposal = pool.make_proposal(
                 intent,
                 evidence_scope=evidence_scope,
