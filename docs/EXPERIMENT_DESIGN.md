@@ -386,3 +386,37 @@ Earlier run directories under `runs/` are diagnostic artifacts. In
 particular `runs/pilot-real-20261016-020531/pilot-v1` is non-evidential: it
 was never evaluated, must not be modified, re-run or evaluated post hoc, and
 no scientific claim may be derived from it.
+
+## 11. Exploratory Multi-Agent & CTAP Extensions (Arm D — Non-Confirmatory)
+
+All rules in §§1–10 above define the **frozen confirmatory A/B/C pilot**
+(`config/pilot.json`, pinned by `docs/PREREGISTERED_PROTOCOL.json` and
+`docs/BC_V6_PROTOCOL_FREEZE.json`). The repository also implements an
+**exploratory** fourth arm (`D` / `armD` / `coordinated`) and a controlled
+ablation harness (`python -m reconx ablate-ctap` / `src/reconx/ablation.py`)
+for multi-agent coordination research:
+
+* **Exploratory isolation:** `config/pilot.json` lists only `["A", "B", "C"]`.
+  Arm D is opt-in (`--arms D` or `smoke_config()` / `ablate-ctap`) and never
+  alters A/B/C prompts, budgets, splits, or confirmatory decision rules.
+* **Arm D + Phase 3 CTAP architecture:** Five deterministic in-process agents
+  (`agt-static`, `agt-probe`, `agt-analyst`, `agt-implement`, `agt-repair` in
+  `agent_runtime.py`) publish and evaluate bounded action instances in a
+  run-scoped Cross-Agent Transferable Action Pool (`action_pool.py`), followed
+  by neutral deterministic proposal arbitration (`planner.arbitrate_agent_proposals`)
+  and centralized stop guards (`PlannerStopDecision`). `TERMINATE` is never
+  transferable, cross-run transfer and historical performance scoring are
+  disabled, and no `planner` LLM call is issued.
+* **Bounded Tool Agents & Fair Tournament (`tool_agents.py`, `tournament.py`):**
+  All target/candidate/disassembler executions route exclusively through
+  `observe.run_observed()` under sanitized `BASE_ENV`, process containment,
+  and streaming output caps, never accessing `targets/*.c`. Multi-candidate
+  tournaments allocate `max_cand_execs` fairly across compiling entrants and
+  rank by pass rate and evaluated-input parity.
+* **Controlled CTAP ablation (`ablate-ctap`):** Executes paired `without_ctap`
+  (`ctap_enabled=False`, zero cross-agent pool adoption) vs `with_ctap`
+  (`ctap_enabled=True`, shared pool adoption/reuse) runs under identical
+  5-agent budgets and shared byte-disjoint splits. Its JSON/Markdown reports
+  strictly separate **Engineering Correctness** (`verify_artifacts`, ledger
+  parity, invariant checks) from **Empirical Observations**, explicitly marking
+  `mock` runs as `NON-EXPERIMENTAL`.

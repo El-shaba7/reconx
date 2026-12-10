@@ -126,6 +126,7 @@ class PlannerState:
     max_stagnant_rounds: int = DEFAULT_MAX_STAGNANT_ROUNDS
     preferred_tournament_k: int = DEFAULT_TOURNAMENT_K
     preferred_probe_k: int = DEFAULT_PROBE_BATCH_K
+    fuzz_probes_enabled: bool = False
 
     @property
     def last_action(self) -> str | None:
@@ -176,6 +177,7 @@ class PlannerState:
             "dominant_failure_mode": self.dominant_failure_mode,
             "fault_count": self.fault_count,
             "stagnant_rounds": self.stagnant_rounds,
+            "fuzz_probes_enabled": self.fuzz_probes_enabled,
             "recent_actions": list(self.action_history[-4:]),
         }
 
@@ -271,10 +273,9 @@ def allowed_actions(state: PlannerState) -> tuple[str, ...]:
         allowed.append(ACTION_INSPECT_STATIC)
 
     can_probe = (
-        state.unprobed_pool_remaining > 0
+        (state.unprobed_pool_remaining > 0 or state.fuzz_probes_enabled)
         and state.oracle_execs_remaining > 0
         and last != ACTION_PROBE_DYNAMIC
-        and state.calls_remaining >= 2
     )
     if can_probe:
         allowed.append(ACTION_PROBE_DYNAMIC)
@@ -323,18 +324,23 @@ def _negotiate_tournament_k(state: PlannerState, requested_k: int | None = None)
     want = requested_k if requested_k is not None else state.preferred_tournament_k
     want = max(1, min(4, want))
     # Reserve calls for future refinement when early in the run and call budget is tight,
-    # while still running >=2 entrants whenever at least 2 calls are available.
-    if state.calls_remaining <= 1:
+    # while still running >=2 entrants whenever at least 2 calls and execs are available.
+    if state.calls_remaining <= 1 or state.cand_execs_remaining <= 1:
         return 1
-    return min(want, state.calls_remaining)
+    return min(want, state.calls_remaining, state.cand_execs_remaining)
 
 
 def _negotiate_probe_k(state: PlannerState) -> int:
+    avail_pool = (
+        state.unprobed_pool_remaining
+        if state.unprobed_pool_remaining > 0
+        else (state.preferred_probe_k if state.fuzz_probes_enabled else 0)
+    )
     return max(
         1,
         min(
             state.preferred_probe_k,
-            state.unprobed_pool_remaining,
+            avail_pool,
             state.oracle_execs_remaining,
         ),
     )
@@ -492,7 +498,6 @@ def select_next_action(state: PlannerState) -> PlannerDecision:
             state.probe_batches_run <= state.round_no
             and state.dominant_failure_mode in ("exit_code_mismatch", "stdout_divergence")
             and ACTION_PROBE_DYNAMIC in legal
-            and state.calls_remaining >= 3
         ):
             pk = _negotiate_probe_k(state)
             return PlannerDecision(

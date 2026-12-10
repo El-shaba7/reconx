@@ -215,7 +215,9 @@ class RunContext:
     tool_invocations: list = field(default_factory=list)
     planner_decisions: list = field(default_factory=list)
     tournaments: list = field(default_factory=list)
-    # ---- Phase 3 CTAP runtime accounting (Arm D only) -------------------
+    # ---- Phase 3/4 CTAP runtime & ablation controls (Arm D only) --------
+    ctap_enabled: bool = True
+    fuzz_probes_enabled: bool = False
     action_instances: list = field(default_factory=list)
     agent_proposals: list = field(default_factory=list)
     authorized_reuses: list = field(default_factory=list)
@@ -1449,7 +1451,7 @@ def _run_arm_d(
 
     # Phase 3 CTAP runtime state: explicit agents, run-scoped pool, no LLM calls.
     agent_registry = AgentRegistry()
-    agent_runner = AgentRunner(agent_registry)
+    agent_runner = AgentRunner(agent_registry, ctap_enabled=ctx.ctap_enabled)
     ctap_pool = ActionPool(ctx.run_id, agent_registry)
     ctap_recent_refs: list[str] = []
 
@@ -1528,7 +1530,7 @@ def _run_arm_d(
             stagnant_rounds = 0
         elif ctx.spec_version > last_seen_spec_version:
             last_seen_spec_version = ctx.spec_version
-            stagnant_rounds += 1
+            stagnant_rounds = 0
         else:
             stagnant_rounds += 1
 
@@ -1578,6 +1580,7 @@ def _run_arm_d(
             action_history=tuple(action_history),
             stagnant_rounds=stagnant_rounds,
             max_rounds=int(ctx.budgets.rounds_max),
+            fuzz_probes_enabled=bool(ctx.fuzz_probes_enabled),
         )
 
         legal = allowed_actions(pstate)
@@ -1620,6 +1623,7 @@ def _run_arm_d(
                 evidence_scope=evidence_scope,
                 recent_actions=tuple(action_history),
                 recent_refs=tuple(ctap_recent_refs),
+                ctap_enabled=ctx.ctap_enabled,
             )
             known_instance_refs = {str(row.get("action_ref")) for row in ctx.action_instances}
             for instance in step_result.new_instances:
@@ -1789,6 +1793,10 @@ def _run_arm_d(
                 exclude=probed_inputs | disclosed,
                 k=decision.probe_k,
                 focus=discriminator_inputs,
+                allow_mutations=bool(ctx.fuzz_probes_enabled),
+                mutation_seeds=[c.input for c in open_pool] or list(ctx.initial),
+                step_index=step,
+                seed=ctx.seed,
             )
             rem_oracle = max(
                 0, ctx.budgets.oracle_exec_max_per_run - ctx.oracle.exec_count
@@ -2484,6 +2492,7 @@ def run_arm(ctx: RunContext) -> dict[str, Any]:
         "tool_invocations": ctx.tool_invocations,
         "planner_decisions": ctx.planner_decisions,
         "tournaments": ctx.tournaments,
+        "ctap_enabled": bool(ctx.ctap_enabled) if ctx.arm == "D" else None,
         "action_instances": ctx.action_instances,
         "agent_proposals": ctx.agent_proposals,
         "authorized_reuses": ctx.authorized_reuses,

@@ -86,11 +86,34 @@ class TournamentEntrant:
     def fault_count(self) -> int:
         return self.timeouts + self.crashes + self.output_limits
 
-    def rank_key(self) -> tuple[int, int, int, int, int, int]:
-        """Higher tuple value wins deterministically."""
+    @property
+    def evaluated_count(self) -> int:
+        return self.total_inputs
+
+    def rank_key(self) -> tuple[int, int, float, int, int, int, int, int, int]:
+        """Higher tuple value wins deterministically.
+
+        Compilable entrants are compared primarily by pass rate and evaluated
+        input parity.  When an extreme shared execution cap (``max_cand_execs <
+        num_compiling``) leaves an entrant unevaluated (``total_inputs == 0``),
+        an unfalsified compiling entrant (tier 1) ranks below any entrant with
+        verified passes (tier 2) and above an entrant that was evaluated and
+        achieved 0% passes (tier 0, provably falsified).
+        """
         effective_size = self.source_bytes if self.source is not None else 10**9
+        if not self.compiles:
+            eval_tier = 0
+        elif self.total_inputs > 0 and self.pass_count > 0:
+            eval_tier = 2
+        elif self.total_inputs == 0:
+            eval_tier = 1
+        else:
+            eval_tier = 0
         return (
             1 if self.compiles else 0,
+            eval_tier,
+            self.pass_rate,
+            self.total_inputs,
             self.pass_count,
             1 if self.fault_count == 0 else 0,
             -self.fault_count,
@@ -108,6 +131,7 @@ class TournamentEntrant:
             "compiler_exit": self.compiler_exit,
             "pass_count": self.pass_count,
             "total_inputs": self.total_inputs,
+            "evaluated_count": self.total_inputs,
             "pass_rate": self.pass_rate,
             "timeouts": self.timeouts,
             "crashes": self.crashes,
@@ -261,6 +285,33 @@ def evaluate_tournament(
                 oracle_execs += 1
             active_bank.append((ev_id, inp, o_obs))
 
+    # Allocate candidate execution budget fairly across all compiling entrants
+    # so Entrant 0 can never starve subsequent entrants on a tight shared cap.
+    compiling_indices = [
+        idx for idx, _s, _src, cand, _a in compiled if cand is not None and cand.ok
+    ]
+    num_compiling = len(compiling_indices)
+    quota_by_idx: dict[int, int] = {}
+    if num_compiling > 0 and active_bank:
+        if max_cand_execs is None:
+            for c_idx in compiling_indices:
+                quota_by_idx[c_idx] = len(active_bank)
+        elif max_cand_execs <= 0:
+            for c_idx in compiling_indices:
+                quota_by_idx[c_idx] = 0
+        else:
+            equal_quota = max_cand_execs // num_compiling
+            if equal_quota >= 1:
+                per_entrant_cap = min(len(active_bank), equal_quota)
+                for c_idx in compiling_indices:
+                    quota_by_idx[c_idx] = per_entrant_cap
+            else:
+                for pos, c_idx in enumerate(compiling_indices):
+                    quota_by_idx[c_idx] = 1 if pos < max_cand_execs else 0
+    else:
+        for c_idx in compiling_indices:
+            quota_by_idx[c_idx] = 0
+
     # Track per-input Observation keys across compiling entrants to detect
     # inter-candidate discriminator inputs.
     obs_keys_by_input: dict[bytes, set[tuple[Any, ...]]] = {}
@@ -285,7 +336,7 @@ def evaluate_tournament(
                     compile_stderr=stderr,
                     compiler_exit=cand.compiler_exit if cand is not None else None,
                     pass_count=0,
-                    total_inputs=len(active_bank),
+                    total_inputs=0,
                     pass_rate=0.0,
                     timeouts=0,
                     crashes=0,
@@ -302,10 +353,9 @@ def evaluate_tournament(
         output_limits = 0
         tested = 0
         mismatches: list[Counterexample] = []
+        entrant_cap = quota_by_idx.get(idx, 0)
 
-        for ev_id, inp, o_obs in active_bank:
-            if max_cand_execs is not None and cand_execs >= max_cand_execs:
-                break
+        for ev_id, inp, o_obs in active_bank[:entrant_cap]:
             c_obs = candidate_observe(cand, inp, limits)
             cand_execs += 1
             tested += 1

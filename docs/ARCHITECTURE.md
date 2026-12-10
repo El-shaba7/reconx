@@ -31,8 +31,8 @@ Implemented scope (`src/reconx/__init__.py`, `README.md`):
   closed-source binaries. Target behaviors per `README.md`: `pktdec` binary
   packet decoder; `binint` mixed-base integer parser; `rld` run-length
   decoder; `cksum` multi-checksum utility; `kvparse` config parser.
-- **Three arms** `src/reconx/__init__.py::ARM_A/ARM_B/ARM_C` (`ALL_ARMS`,
-  re-exported `src/reconx/arms.py::ARMS`):
+- **Three frozen baseline arms (`A`, `B`, `C`) plus exploratory Arm `D`**
+  (`src/reconx/__init__.py::BASELINE_ARMS`, `ARM_D`, `ALL_ARMS`):
   - **A** — one-shot Implementer from 20 initial examples; no counterexample
     feedback (`src/reconx/arms.py::run_arm`, `ctx.arm == "A"`).
   - **B** — iterative Implementer; raw counterexamples + current source;
@@ -41,13 +41,18 @@ Implemented scope (`src/reconx/__init__.py`, `README.md`):
     `src/reconx/prompts.py::impl_patch_user`).
   - **C** — Analyst → Evidence Ledger → Specification → Implementer;
     Analyst mediates counterexamples into spec revisions + claims; Implementer
-    sees only spec + current source + compiler error + bounded verified
-    oracle evidence + `spec_state`, never raw ledger/transcripts/counterexamples
-    as such (`src/reconx/arms.py::_c_refinement_exchange`,
-    `src/reconx/prompts.py::impl_spec_user`, `_verified_evidence_for_c`;
-    arm docstring in `src/reconx/arms.py`). *See "Contradictions" in
-    `docs/AGENT_WORKFLOW.md` for a current wiring discrepancy in what spec
-    version the Implementer receives.*
+    receives the latest refined `ctx.effective_spec` every round (fixed in
+    Phase 1) + current source + compiler error + bounded verified oracle
+    evidence + `spec_state`, never raw ledger/transcripts/counterexamples
+    (`src/reconx/arms.py::_c_refinement_exchange`,
+    `src/reconx/prompts.py::impl_spec_user`, `_verified_evidence_for_c`).
+  - **D (`armD` / `coordinated`, exploratory — opt-in outside frozen
+    `config/pilot.json`)** — 5 deterministic CTAP agents (`agent_runtime.py`)
+    publishing/adopting bounded actions in `action_pool.ActionPool`, neutral
+    deterministic Planner arbitration (`planner.py`, zero `planner` LLM calls),
+    sandboxed black-box Tool Agents (`tool_agents.py`), and fair multi-candidate
+    tournaments (`tournament.py`), plus paired with/without-CTAP ablation
+    (`ablation.py` / `python -m reconx ablate-ctap`).
 - **Primary observable:** byte-exact equality of
   `(stdout, stderr, exit_code)`; the implemented `Observation.key()`
   (`src/reconx/observe.py`) also includes `timed_out` and `output_limit`
@@ -182,7 +187,8 @@ and `--runs-root` via `_add_config_arg`; `cmd_run` also accepts `--targets`,
 | `report` | `cmd_report` | `report.build_report`; prints verdict + rationale; always returns 0. |
 | `verify` | `cmd_verify` | `verify.verify_artifacts`; `render_verification`; exit 1 unless `ok`. |
 | `preflight` | `cmd_preflight` | `preflight.preflight`; `render_preflight`; exit 1 unless `ok`. |
-| `smoke` | `cmd_smoke` | NON-EXPERIMENTAL `runner.smoke_config()` (mock; 2 targets; 1 rep; small splits/budgets); `run_experiment` + `evaluate_experiment` + `build_report`; **accepts `--config` but ignores it**; exit 0 iff decision `NON-EXPERIMENTAL`. |
+| `smoke` | `cmd_smoke` | NON-EXPERIMENTAL `runner.smoke_config()` (mock; 2 targets; 1 rep; arms A/B/C/D; small splits/budgets); `run_experiment` + `evaluate_experiment` + `build_report`; exit 0 iff decision `NON-EXPERIMENTAL`. |
+| `ablate-ctap` | `cmd_ablate_ctap` | Paired exploratory Arm D ablation (`ablation.run_ctap_ablation`) comparing `ctap_enabled=False` vs `ctap_enabled=True` under identical 5-agent budgets and shared splits; writes `ablation_report.json` + `ablation_report.md`; exit 0 iff `engineering_correctness.ok`. |
 
 The `__main__` docstring says "all four stages are required" but lists five;
 README and `preflight.required_stages` name **preflight → run → eval → report
@@ -247,9 +253,14 @@ README and `preflight.required_stages` name **preflight → run → eval → rep
   `observe.run_observed([binary], ..., env=BASE_ENV)`.
 - `load_oracle(target_id, limits, bin_dir=None)` → `TargetOracle`; raises
   `NativeBuildError` if binary missing (`run python -m reconx build`).
-- **Binary intake:** only the five in-repo targets; no ELF/PE parsing,
-  arbitrary closed-source binary intake, dynamic instrumentation, unpacking,
-  or cross-architecture support in current code.
+- **Binary metadata (`inspect_binary`):** pure-stdlib `ELF` and `PE/COFF`
+  header inspection extracting `format`, `arch`, `size_bytes`, `stripped`, and
+  `sha256` (fail-closed on truncated/corrupt headers), recorded in
+  `provenance.target_binaries()` and checked by `preflight` and `verify`. On
+  Windows, `targets.build_targets` and `candidate.compile_candidate` link the
+  cached `observe.ensure_win32_binmode_obj()` CRT shim (`_O_BINARY` on
+  `stdin`/`stdout`) and resolve `.exe` suffixes transparently without touching
+  `targets/*.c`.
 
 ### 3.4 Bounded observation — `src/reconx/observe.py`
 
@@ -1253,7 +1264,70 @@ python version + implementation + system + release + machine; no hostname;
 no env. `target_binaries`. `preregistration`: SHA-256 +
 `protocol_version`. `collect`. `run_block` per run. `REPO_ROOT`. 
 `experiment_config.json.provenance`. `run_result.json.provenance`.
-**No credential, token or environment value is written.** 
+**No credential, token or environment value is written.**
+
+### 3.16 Bounded Tool Agents & Fair Tournament — `src/reconx/tool_agents.py`, `src/reconx/tournament.py`
+
+- **`tool_agents.py` (`TOOL_AGENTS_VERSION="recon-tools-v1"`):**
+  - `resolve_tool_binary`: enforces strict black-box sandbox containment,
+    blocking `targets/*.c`, `.secrets/`, `src/`, `config/`, `docs/`, `runs/`,
+    and paths outside `allowed_roots`.
+  - `inspect_static`: reads at most `STATIC_MAX_READ_BYTES` (4 MiB), extracts
+    pure-stdlib `ELF`/`PE` metadata, section names, byte entropy, and bounded
+    strings filtered by `_is_sensitive_string` (redacting target names,
+    filesystem/repo paths, and secret tokens while preserving benign `/`
+    protocol strings such as `HTTP/1.1` or `a/b`), plus path-free
+    `discover_re_tools()` (`objdump`, `rizin`, `ghidra`) and optional
+    `inspect_disassembly()` (`objdump -d --no-show-raw-insn` or `rizin`,
+    executed strictly via `observe.run_observed`).
+  - `select_probe_inputs`, `generate_fuzz_probes`, `run_probes`: deterministic
+    targeted probe selection plus seeded black-box mutation fuzzing (bit/byte
+    flips, boundary integers/length mismatches, delimiter/key-value mutations),
+    executed exclusively via `observe.run_observed`.
+  - `analyze_counterexamples`: deterministic failure-mode clustering and first
+    byte-divergence offset summaries.
+- **`tournament.py` (`TOURNAMENT_VERSION="recon-tournament-v1"`):**
+  - `evaluate_tournament`: compiles $K$ strategy-diverse candidates (failing
+    closed via `TournamentInfraError` on toolchain `infra_error`), allocates
+    `max_cand_execs` fairly across all compiling entrants (preventing Entrant 0
+    starvation), and ranks deterministically by compilation, evaluation tier,
+    `pass_rate`, `evaluated_count` parity, zero faults, and C source byte size.
+
+### 3.17 Phase 3 CTAP Core, Agent Runtime & Planner Arbitration — `src/reconx/action_pool.py`, `src/reconx/agent_runtime.py`, `src/reconx/planner.py`
+
+- **`action_pool.py` (`POOL_VERSION="recon-action-pool-v1"`):**
+  - Run-scoped, in-memory `ActionPool` holding immutable `ActionInstance`
+    objects for transferable actions (`INSPECT_STATIC`, `PROBE_DYNAMIC`,
+    `REFINE_SPEC`, `IMPLEMENT_CANDIDATES`, `REPAIR_COMPILE`; `TERMINATE` is
+    explicitly non-transferable).
+  - Enforces `MATERIAL_STATE_KEYS` / `material_state_fingerprint()` freshness,
+    `BudgetContext` (`cand_execs_remaining >= tournament_k`,
+    `probe_k <= oracle_execs_remaining`), immutable creator attribution with
+    `parent_action_ref` derivation lineage, and strict separation between
+    `AdoptionIntent`, `AgentProposal`, `AuthorizedReuse`, and `Execution`.
+    Cross-run transfer and historical performance scoring are disabled.
+- **`agent_runtime.py`:**
+  - `AgentRegistry` and `AgentRunner` running 5 deterministic agents
+    (`agt-static`, `agt-probe`, `agt-analyst`, `agt-implement`, `agt-repair`)
+    under `AgentBudgetPolicy` ceilings. Supports `ctap_enabled: bool = True`
+    (`ctap_enabled=False` restricts pool ranking to `creator_agent_id == agent_id`
+    for controlled ablation).
+- **`planner.py` (`PLANNER_VERSION="recon-planner-v1"`):**
+  - `PlannerState`, `allowed_actions` (`can_probe` requires remaining
+    oracle/probe budget and 0 LLM calls), centralized `planner_stop_decision`
+    (`PlannerStopDecision`), neutral deterministic `arbitrate_agent_proposals`
+    (agent-identity-blind), and `adjudicate_planner_step` (never silently
+    rewrites proposals; Arm D issues zero `planner` LLM calls).
+
+### 3.18 Controlled CTAP Ablation — `src/reconx/ablation.py`
+
+- `run_ctap_ablation` / `python -m reconx ablate-ctap`: executes paired
+  `without_ctap` (`ctap_enabled=False`) and `with_ctap` (`ctap_enabled=True`)
+  Arm D experiments under identical 5-agent budgets, targets, seeds, and shared
+  byte-disjoint splits, running full `eval`, `report`, and `verify_artifacts`
+  on both conditions and emitting `ablation_report.json` + `ablation_report.md`
+  with strict separation between `engineering_correctness` and
+  `empirical_observations` (`NON-EXPERIMENTAL` when run on `mock`).
 
 ---
 
@@ -1288,32 +1362,31 @@ runs/<experiment_id>/
 
 ## 5. Current implementation vs future
 
-**Currently implemented:** native C black-box reconstruction; generated
-five-target oracles; deterministic disjoint splits; A/B/C; evidence
-ledger; Analyst + Specification + Implementer + Runner; strict spec deltas;
-claim validation; bounded evidence; compilation + one shared repair;
-differential testing; held-out evaluation; ITT reporting + pre-registered
-verdict; verify + preflight + provenance; OpenAI-compatible backend; Pi
-CLI backend; mock NON-EXPERIMENTAL; splits/build/smoke; reproducibility
-fingerprint. No formal equivalence; all "Supported" = consistent with
-finite cited evidence.
+**Currently implemented (Phases 0–4):** cross-platform POSIX (`rlimit` +
+`setsid` + `os.killpg`) and Windows (`CREATE_SUSPENDED` Win32 Job Objects +
+`STARTUPINFOEXW` handle allowlist + `win32_binmode` `_O_BINARY` shim)
+containment with active streaming `out_cap_bytes` enforcement and dual
+Ubuntu/Windows GitHub Actions CI; pure-stdlib `ELF`/`PE/COFF` binary metadata
+(`inspect_binary`); unified `PROMPT_VERSION` and hardened `recon-delta-v2` JSON
+delta parsing; frozen confirmatory Arms A/B/C (with multi-round refined-spec
+propagation); exploratory Arm D with 5 deterministic CTAP agents
+(`agent_runtime.py`), run-scoped `ActionPool` (`action_pool.py`), neutral
+deterministic Planner arbitration (`planner.py`, zero `planner` LLM calls),
+bounded black-box Tool Agents (`tool_agents.py`: 4 MiB read cap, refined
+string redaction, `discover_re_tools`, bounded `inspect_disassembly`,
+deterministic seeded `generate_fuzz_probes`), fair multi-candidate tournaments
+(`tournament.py`), SQLite CTAP/multi-agent ledger tables + `verify.py` parity
+gates, and controlled paired `ablate-ctap` ablation (`ablation.py`). All
+"Supported" claims mean consistency with finite cited evidence, never formal
+equivalence proof.
 
-**Future only / not implemented.** The task's **Ghidra**, **angr**, **Z3**,
-**AFL++** are *not* current capabilities. `src/reconx/__init__.py`
-explicitly scopes MVP without Ghidra/angr/Z3/fuzzing/equivalence proofs;
-README says no AFL++; `docs/ReconX_Roles.md` marks **C4 AFL++**, **C5
-Ghidra**, **C7 angr/Z3** (and C2 ELF/PE intake, C6 Frida, A3 counterexample
-ranking, A4 deterministic planner, A5 autonomy) `proposed`; no such code,
-submodules, or tool adapters exist under `src/reconx`. No static
-decompilation/lifting; no symbolic execution; no solver-generated
-counterexamples; no coverage-guided fuzzing; no crash/memory-safety
-fuzzing; no AFL++ corpus adapter; no arbitrary binary targets; no ELF/PE
-intake; no OS sandbox beyond rlimits/timeout/env + `setsid`; no
-container/namespace/seccomp isolation; no hidden tests beyond held-out
-generated splits; no formal/proof claims; no LangChain/LangGraph/CrewAI;
-no extra planning agents. If added later, these would be **future work
-feeding evidence into the same ledger/diff contracts**, not currently
-implemented features. 
+**Future only / not implemented:** symbolic execution (`angr` / `Z3` SMT
+constraint solving), dynamic binary instrumentation (`Frida`), persistent
+coverage-guided `AFL++` fuzzing daemons, decompiler AST lifting (`ghidra`
+availability is discovered safely via `discover_re_tools()`, while external
+disassembly uses bounded `objdump`/`rizin` with graceful fallback when absent),
+arbitrary closed-source binary intake outside configured sandbox roots, and
+formal equivalence certificates.
 
 **`docs/PI_BACKEND.md`** documents an optional Pi adapter, but parts are
 stale (`kilo`, `backend.thinking`, Kilo naming; model catalog status);

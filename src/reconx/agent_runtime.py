@@ -272,16 +272,21 @@ def _draft_definitions(agent_id: AgentId, summary: Mapping[str, Any]) -> tuple[t
             return ()
         return (("INSPECT_STATIC", {}, {"static_inspected": False}, "collect structural facts"),)
     if agent_id == "agt-probe":
-        probe_k = min(2, oracle, unprobed)
+        fuzz_ok = bool(summary.get("fuzz_probes_enabled"))
+        avail_probes = unprobed if unprobed > 0 else (2 if fuzz_ok else 0)
+        probe_k = min(2, oracle, avail_probes)
         if probe_k < 1:
             return ()
+        default_reason = "mutation_fuzz" if (unprobed <= 0 and fuzz_ok) else "boundary"
         return (
             (
                 "PROBE_DYNAMIC",
                 {
                     "probe_k": probe_k,
                     "focus_evidence_ids": focus,
-                    "selection_reason": str(summary.get("dominant_failure_mode") or "boundary"),
+                    "selection_reason": str(
+                        summary.get("dominant_failure_mode") or default_reason
+                    ),
                 },
                 {
                     "dominant_failure_mode": summary.get("dominant_failure_mode"),
@@ -309,15 +314,16 @@ def _draft_definitions(agent_id: AgentId, summary: Mapping[str, Any]) -> tuple[t
             ),
         )
     if agent_id == "agt-implement":
+        cand_execs = int(summary.get("cand_execs_remaining", calls))
         needs_impl = not summary.get("has_candidate") or bool(
             summary.get("spec_updated_since_impl")
         )
-        if not needs_impl or calls < 1:
+        if not needs_impl or calls < 1 or cand_execs < 1:
             return ()
         return (
             (
                 "IMPLEMENT_CANDIDATES",
-                {"tournament_k": min(2, calls, 4)},
+                {"tournament_k": min(2, calls, cand_execs, 4)},
                 {
                     "spec_version": summary.get("spec_version"),
                     "spec_updated_since_impl": summary.get("spec_updated_since_impl"),
@@ -407,10 +413,13 @@ class AgentRunner:
         registry: AgentRegistry,
         policies: Sequence[_DeterministicAgentPolicy] | None = None,
         budget_policy: AgentBudgetPolicy | None = None,
+        *,
+        ctap_enabled: bool = True,
     ) -> None:
         self.registry = registry
         self.policies = tuple(policies or default_policies())
         self.budget_policy = budget_policy or DEFAULT_AGENT_BUDGET_POLICY
+        self.ctap_enabled = bool(ctap_enabled)
         known = {policy.agent_id for policy in self.policies}
         unknown = [aid for aid in known if aid not in registry.ids]
         if unknown:
@@ -431,7 +440,9 @@ class AgentRunner:
         recent_actions: Sequence[str] = (),
         recent_refs: Sequence[str] = (),
         step_window: int = 2,
+        ctap_enabled: bool | None = None,
     ) -> Phase3StepResult:
+        effective_ctap = self.ctap_enabled if ctap_enabled is None else bool(ctap_enabled)
         canonical_summary = dict(summary)
         canonical_summary["citable_evidence_ids"] = tuple(citable_evidence_ids)
         state_version = state_version_for(canonical_summary)
@@ -508,6 +519,10 @@ class AgentRunner:
                 continue
             evaluated += 1
             ranked = pool.rank(agent_id, selection_context)
+            if not effective_ctap:
+                ranked = tuple(
+                    c for c in ranked if c.instance.creator_agent_id == agent_id
+                )
             selected = policy.evaluate(policy.observe(observation), ranked)
             if selected is None:
                 continue
