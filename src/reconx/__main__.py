@@ -34,8 +34,14 @@ import json
 import sys
 from pathlib import Path
 
-from .config import load_config
-from .runner import RUNS_ROOT, generate_splits, run_experiment, smoke_config, verify_splits
+from .config import load_config, normalize_arm
+from .runner import (
+    RUNS_ROOT,
+    generate_splits,
+    run_experiment,
+    smoke_config,
+    verify_splits,
+)
 from .targets import DEFAULT_BIN_DIR, build_targets
 
 
@@ -73,7 +79,7 @@ def cmd_run(args) -> int:
     if args.targets:
         cfg.targets = args.targets.split(",")
     if args.arms:
-        cfg.arms = args.arms.split(",")
+        cfg.arms = [normalize_arm(a) for a in args.arms.split(",") if a.strip()]
     if args.reps is not None:
         cfg.repetitions = args.reps
     if cfg.backend.kind != "mock" and not cfg.backend.configured:

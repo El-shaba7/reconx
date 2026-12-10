@@ -17,7 +17,7 @@ goes through the Analyst's specification).
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from . import PROMPT_VERSION  # noqa: F401 - canonical re-export
@@ -582,3 +582,218 @@ def messages(system: str, user: str) -> list[dict[str, str]]:
         {"role": "system", "content": system},
         {"role": "user", "content": user},
     ]
+
+
+# --------------------------------------------------------------------------
+# Phase 2: Coordinated Multi-Agent Prompts (Arm D: Planner + Tool Context + Tournament)
+# --------------------------------------------------------------------------
+
+PLANNER_SCHEMA_VERSION = "recon-plan-v1"
+PLANNER_ACTIONS = (
+    "INSPECT_STATIC",
+    "PROBE_DYNAMIC",
+    "REFINE_SPEC",
+    "IMPLEMENT_CANDIDATES",
+    "REPAIR_COMPILE",
+    "TERMINATE",
+)
+PLANNER_TOP_LEVEL_KEYS = frozenset(
+    {"schema_version", "action", "tournament_k", "rationale", "focus_evidence_ids"}
+)
+
+PLANNER_SYSTEM = """You are the Coordinator Planner role in a black-box behavioral reconstruction system.
+
+You inspect the current reconstruction state (remaining model-call and execution
+budgets, specification confidence, candidate compilation status, failure-mode
+clusters, and available behavioral evidence ids) and choose the single best next
+action from the allowed vocabulary.
+
+Closed action vocabulary:
+- "INSPECT_STATIC": run the sandboxed static binary inspector (0 model calls).
+- "PROBE_DYNAMIC": run targeted runtime probes against the binary (0 model calls).
+- "REFINE_SPEC": invoke the Analyst to synthesize or update the specification (1 model call).
+- "IMPLEMENT_CANDIDATES": run a multi-candidate synthesis tournament (tournament_k model calls).
+- "REPAIR_COMPILE": run targeted compiler-diagnostic repair on a broken candidate (1 model call).
+- "TERMINATE": finish early when all checks pass or budgets/diminishing returns are reached.
+
+Rules:
+1. You MUST pick an action listed in ALLOWED_ACTIONS for this step.
+2. Never select REFINE_SPEC unless at least 2 model calls remain (1 to refine, >=1 to implement).
+3. Cite ONLY behavioral evidence ids copied verbatim from CITABLE EVIDENCE IDS in
+   "focus_evidence_ids" (or [] when none apply).
+4. You have no shell, no filesystem access, and no reference source access.
+"""
+
+PLANNER_CONTRACT = """\n===== PLANNER RESPONSE CONTRACT (strict) =====
+Your ENTIRE reply must be ONE raw JSON object and nothing else (no prose, no markdown fences):
+{
+  "schema_version": "recon-plan-v1",
+  "action": "<one action from ALLOWED_ACTIONS>",
+  "tournament_k": 2,
+  "rationale": "<concise single-line justification with properly escaped JSON characters>",
+  "focus_evidence_ids": ["<id from CITABLE EVIDENCE IDS>"]
+}
+Key types (mandatory):
+- "schema_version": string, must equal "recon-plan-v1"
+- "action": string, must appear in ALLOWED_ACTIONS
+- "tournament_k": integer in [1, 4] (used when action is IMPLEMENT_CANDIDATES; set 1 otherwise)
+- "rationale": non-empty single-line string (no raw control characters 0x00-0x1F)
+- "focus_evidence_ids": array of strings copied verbatim from CITABLE EVIDENCE IDS (or [])
+"""
+
+_STRATEGY_DIRECTIVES: dict[str, str] = {
+    "spec_strict": (
+        "Implement a clean, specification-faithful state machine following every "
+        "validation rule, output format, and exit status in exact order."
+    ),
+    "defensive_boundary": (
+        "Prioritize defensive byte-exact binary I/O: handle empty input, embedded "
+        "NUL bytes (0x00), CRLF vs LF boundaries, integer overflow, and exact length "
+        "bounds without buffering assumptions."
+    ),
+    "minimal_state_machine": (
+        "Prefer a compact, single-pass, minimal-branching implementation with small "
+        "code footprint and zero redundant allocations."
+    ),
+}
+
+
+def planner_user(
+    state_summary: Mapping[str, Any],
+    allowed_actions: Sequence[str],
+    citable_ids: Iterable[str] | None = None,
+) -> str:
+    """Build the bounded user prompt for the Coordinator Planner role."""
+    ids = sorted(set(citable_ids or ()))
+    allowed = [a for a in allowed_actions if a in PLANNER_ACTIONS]
+    lines = [
+        "Select the next coordinated multi-agent action for this reconstruction step.\n",
+        "\nSTATE SUMMARY:\n",
+    ]
+    for k, v in state_summary.items():
+        lines.append(f"- {k}: {v}\n")
+    lines.append("\nALLOWED_ACTIONS (you MUST choose one of these):\n")
+    for act in allowed:
+        lines.append(f"- {act}\n")
+    lines.append(
+        "\nCITABLE EVIDENCE IDS (the ONLY ids permitted in \"focus_evidence_ids\"):\n"
+    )
+    if ids:
+        lines.append("\n".join(f"- {i}" for i in ids) + "\n")
+    else:
+        lines.append("- (none)\n")
+    lines.append(PLANNER_CONTRACT)
+    return "".join(lines)
+
+
+def render_tool_context(
+    static_facts: Mapping[str, Any] | None = None,
+    diff_summary: Mapping[str, Any] | None = None,
+    runner_up_diff: Mapping[str, Any] | None = None,
+) -> str:
+    """Render path-free Tool Agent summaries for the Analyst (never the Implementer)."""
+    blocks: list[str] = []
+    if static_facts:
+        secs = ", ".join(list(static_facts.get("sections") or [])[:12]) or "(none)"
+        strs = list(static_facts.get("strings") or [])[:16]
+        str_preview = ", ".join(repr(s[:48]) for s in strs) if strs else "(none)"
+        blocks.append(
+            "STATIC BINARY INSPECTOR (structural context ONLY, NOT citable in evidence_ids):\n"
+            f"  format={static_facts.get('format')} arch={static_facts.get('arch')} "
+            f"size_bytes={static_facts.get('size_bytes')} stripped={static_facts.get('stripped')} "
+            f"entropy={static_facts.get('entropy_bits_per_byte')}\n"
+            f"  sections: {secs}\n"
+            f"  printable_literals (redacted, bounded): {str_preview}\n"
+        )
+    if diff_summary and diff_summary.get("clusters"):
+        lines = [
+            (
+                "DIFFERENTIAL FAILURE CLUSTERS (cite only underlying cex_id/obs_id in CITABLE EVIDENCE IDS):\n"
+                f"  total_mismatches={diff_summary.get('n_counterexamples')} "
+                f"dominant_mode={diff_summary.get('dominant_mode')} "
+                f"fault_count={diff_summary.get('fault_count')}\n"
+            )
+        ]
+        for cl in list(diff_summary.get("clusters") or [])[:6]:
+            lines.append(
+                f"  - mode={cl.get('mode')} count={cl.get('count')} "
+                f"fields={cl.get('fields')} exit_pairs={cl.get('exit_pairs')} "
+                f"stdout_div={cl.get('stdout_first_divergence')} "
+                f"evidence_ids={cl.get('evidence_ids')}\n"
+            )
+        blocks.append("".join(lines))
+    if runner_up_diff and runner_up_diff.get("clusters"):
+        lines = [
+            (
+                "TOURNAMENT RUNNER-UP DISTINCT FAILURES (diagnostic contrast):\n"
+                f"  distinct_count={runner_up_diff.get('n_counterexamples')} "
+                f"dominant_mode={runner_up_diff.get('dominant_mode')}\n"
+            )
+        ]
+        for cl in list(runner_up_diff.get("clusters") or [])[:4]:
+            lines.append(
+                f"  - mode={cl.get('mode')} count={cl.get('count')} "
+                f"fields={cl.get('fields')} exit_pairs={cl.get('exit_pairs')}\n"
+            )
+        blocks.append("".join(lines))
+    if not blocks:
+        return ""
+    return "\nTOOL AGENT EVIDENCE SUMMARY:\n" + "".join(blocks)
+
+
+def tool_assisted_analyst_user(
+    observations,
+    counterexamples,
+    claims_view,
+    is_initial: bool,
+    *,
+    static_facts: Mapping[str, Any] | None = None,
+    diff_summary: Mapping[str, Any] | None = None,
+    runner_up_diff: Mapping[str, Any] | None = None,
+    **kwargs,
+) -> str:
+    """Arm D Analyst prompt: tool-agent summaries + standard bounded ledger view."""
+    base = analyst_user(observations, counterexamples, claims_view, is_initial, **kwargs)
+    tool_block = render_tool_context(static_facts, diff_summary, runner_up_diff)
+    if not tool_block:
+        return base
+    anchor = "\nCITABLE EVIDENCE IDS"
+    pos = base.find(anchor)
+    if pos < 0:
+        return tool_block + "\n" + base
+    return base[:pos] + "\n" + tool_block + base[pos:]
+
+
+def impl_tournament_user(
+    spec: str,
+    source: str | None,
+    *,
+    strategy: str,
+    entrant_index: int,
+    tournament_k: int,
+    compile_error: str | None = None,
+    verified_evidence=None,
+    spec_state: str | None = None,
+) -> str:
+    """Arm D Tournament Implementer: specification + verified evidence + strategy directive.
+
+    Preserves the strict Implementer boundary: never exposes raw tool dumps,
+    raw ledger records, or unverified Analyst claims.
+    """
+    base_key = strategy.split("_v", 1)[0]
+    directive = _STRATEGY_DIRECTIVES.get(
+        base_key,
+        "Produce a clean, deterministic implementation strictly conforming to the specification.",
+    )
+    header = (
+        f"TOURNAMENT CANDIDATE SYNTHESIS (entrant {entrant_index + 1} of "
+        f"{tournament_k}, strategy={strategy}):\n"
+        f"Strategy focus: {directive}\n\n"
+    )
+    return header + impl_spec_user(
+        spec,
+        source,
+        compile_error=compile_error,
+        verified_evidence=verified_evidence,
+        spec_state=spec_state,
+    )

@@ -42,12 +42,15 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any
 
 from .config import ExperimentConfig
+from .prompts import PLANNER_ACTIONS
 from .provenance import REQUIRED_EXPERIMENT_KEYS, REQUIRED_FINGERPRINT_KEYS
 from .targets import REPO_ROOT
+from .tool_agents import TOOL_NAMES
 
 OK_STATUSES = ("ok", "candidate_broken")
 TERMINAL_STATUSES = ("ok", "candidate_broken", "error", "budget_exhausted")
@@ -470,7 +473,178 @@ def _check_experiment_provenance(exp_cfg: Any, errors: list[str],
     ):
         errors.append(
             f"{REPRO_ERROR}: provenance.prompt_version is not a non-empty string")
+    if "multi_agent_versions" in prov:
+        mav = prov.get("multi_agent_versions")
+        if not isinstance(mav, dict):
+            errors.append(
+                f"{REPRO_ERROR}: provenance.multi_agent_versions is not an object"
+            )
+        else:
+            for mkey in ("tool_agents", "planner", "tournament"):
+                mval = mav.get(mkey)
+                if not isinstance(mval, str) or not mval:
+                    errors.append(
+                        f"{REPRO_ERROR}: provenance.multi_agent_versions.{mkey} "
+                        f"is missing or invalid: {mval!r}"
+                    )
     return fingerprint
+
+
+def _check_multi_agent_metadata(
+    cell: str,
+    arm: str,
+    res: dict[str, Any],
+    runs_root: Path,
+    errors: list[str],
+) -> None:
+    """Validate Phase 2 Planner, Tool Agent, and Tournament records & ledger parity."""
+    tools = res.get("tool_invocations")
+    plans = res.get("planner_decisions")
+    tourns = res.get("tournaments")
+
+    if tools is not None and not isinstance(tools, list):
+        errors.append(f"MALFORMED tool_invocations (not a list): {cell}")
+        return
+    if plans is not None and not isinstance(plans, list):
+        errors.append(f"MALFORMED planner_decisions (not a list): {cell}")
+        return
+    if tourns is not None and not isinstance(tourns, list):
+        errors.append(f"MALFORMED tournaments (not a list): {cell}")
+        return
+
+    if arm == "D" and not plans:
+        errors.append(f"MISSING planner_decisions for coordinated Arm D run: {cell}")
+
+    for idx, t_item in enumerate(tools or []):
+        if not isinstance(t_item, dict):
+            errors.append(f"MALFORMED tool_invocations[{idx}] in {cell}")
+            continue
+        if t_item.get("tool") not in TOOL_NAMES:
+            errors.append(
+                f"UNKNOWN tool_invocations[{idx}].tool {t_item.get('tool')!r}: {cell}"
+            )
+        ev_ids = t_item.get("evidence_ids")
+        if not isinstance(ev_ids, list) or any(
+            not isinstance(e, str) or not e for e in ev_ids
+        ):
+            errors.append(
+                f"INVALID tool_invocations[{idx}].evidence_ids in {cell}"
+            )
+        if not _is_int(t_item.get("oracle_execs")) or t_item["oracle_execs"] < 0:
+            errors.append(
+                f"INVALID tool_invocations[{idx}].oracle_execs in {cell}"
+            )
+
+    behavioral_refs: list[str] = []
+    for idx, p_item in enumerate(plans or []):
+        if not isinstance(p_item, dict):
+            errors.append(f"MALFORMED planner_decisions[{idx}] in {cell}")
+            continue
+        if p_item.get("action") not in PLANNER_ACTIONS:
+            errors.append(
+                f"UNKNOWN planner_decisions[{idx}].action "
+                f"{p_item.get('action')!r}: {cell}"
+            )
+        if not _is_int(p_item.get("step")) or p_item["step"] < 0:
+            errors.append(f"INVALID planner_decisions[{idx}].step in {cell}")
+        if not isinstance(p_item.get("rationale"), str) or not p_item["rationale"].strip():
+            errors.append(f"EMPTY planner_decisions[{idx}].rationale in {cell}")
+        ev_ids = p_item.get("evidence_ids")
+        if not isinstance(ev_ids, list) or any(
+            not isinstance(e, str) or not e for e in ev_ids
+        ):
+            errors.append(
+                f"INVALID planner_decisions[{idx}].evidence_ids in {cell}"
+            )
+        else:
+            behavioral_refs.extend(ev_ids)
+
+    for idx, tr_item in enumerate(tourns or []):
+        if not isinstance(tr_item, dict):
+            errors.append(f"MALFORMED tournaments[{idx}] in {cell}")
+            continue
+        k = tr_item.get("k_candidates")
+        rankings = tr_item.get("rankings")
+        entrants = tr_item.get("entrants")
+        if not _is_int(k) or k < 1:
+            errors.append(f"INVALID tournaments[{idx}].k_candidates in {cell}")
+            continue
+        if not isinstance(rankings, list) or sorted(rankings) != list(range(k)):
+            errors.append(
+                f"INVALID tournaments[{idx}].rankings {rankings!r} for k={k}: {cell}"
+            )
+        if not isinstance(entrants, list) or len(entrants) != k:
+            errors.append(
+                f"INCONSISTENT tournaments[{idx}].entrants count for k={k}: {cell}"
+            )
+        ev_ids = tr_item.get("evidence_ids")
+        if not isinstance(ev_ids, list) or any(
+            not isinstance(e, str) or not e for e in ev_ids
+        ):
+            errors.append(f"INVALID tournaments[{idx}].evidence_ids in {cell}")
+        else:
+            behavioral_refs.extend(ev_ids)
+
+    ledger_path = runs_root / "ledger.sqlite"
+    if arm == "D" and ledger_path.is_file():
+        try:
+            conn = sqlite3.connect(str(ledger_path))
+            try:
+                known_ev = {
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT obs_id FROM observations WHERE run_id=?", (cell,)
+                    )
+                } | {
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT cex_id FROM counterexamples WHERE run_id=?", (cell,)
+                    )
+                }
+                for eid in behavioral_refs:
+                    if eid not in known_ev:
+                        errors.append(
+                            f"{REPRO_ERROR}: untraceable behavioral evidence_id "
+                            f"{eid!r} in {cell}"
+                        )
+                        break
+                n_tools_db = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM tool_invocations WHERE run_id=?",
+                        (cell,),
+                    ).fetchone()[0]
+                )
+                n_plans_db = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM planner_decisions WHERE run_id=?",
+                        (cell,),
+                    ).fetchone()[0]
+                )
+                n_tourns_db = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM tournament_evaluations WHERE run_id=?",
+                        (cell,),
+                    ).fetchone()[0]
+                )
+                if tools is not None and n_tools_db != len(tools):
+                    errors.append(
+                        f"LEDGER MISMATCH in {cell}: tool_invocations "
+                        f"ledger={n_tools_db} != run_result={len(tools)}"
+                    )
+                if plans is not None and n_plans_db != len(plans):
+                    errors.append(
+                        f"LEDGER MISMATCH in {cell}: planner_decisions "
+                        f"ledger={n_plans_db} != run_result={len(plans)}"
+                    )
+                if tourns is not None and n_tourns_db != len(tourns):
+                    errors.append(
+                        f"LEDGER MISMATCH in {cell}: tournament_evaluations "
+                        f"ledger={n_tourns_db} != run_result={len(tourns)}"
+                    )
+            finally:
+                conn.close()
+        except sqlite3.DatabaseError as exc:
+            errors.append(f"LEDGER READ FAILURE during verify of {cell}: {exc}")
 
 
 def _check_run_provenance(cell: str, res: dict, fingerprint: str | None,
@@ -595,6 +769,7 @@ def verify_artifacts(cfg: ExperimentConfig, runs_root: Path) -> dict[str, Any]:
                                                       errors):
             n_token_ok += 1
         _check_run_provenance(run_id, res, experiment_fingerprint, errors)
+        _check_multi_agent_metadata(run_id, arm, res, runs_root, errors)
 
         status = res.get("status")
         category = res.get("failure_category")

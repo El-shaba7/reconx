@@ -13,7 +13,9 @@ PROMPT_VERSION = "recon-prompts-v6"
 ARM_A = "A"  # direct one-shot baseline
 ARM_B = "B"  # naive counterexample feedback loop
 ARM_C = "C"  # ledger-mediated (Analyst + specification) loop
-ALL_ARMS = (ARM_A, ARM_B, ARM_C)
+ARM_D = "D"  # coordinated multi-agent (Tool Agents + Planner + Tournament)
+BASELINE_ARMS = (ARM_A, ARM_B, ARM_C)
+ALL_ARMS = (ARM_A, ARM_B, ARM_C, ARM_D)
 
 # Claim statuses. "Proved" is deliberately NOT an allowed status in this MVP.
 CLAIM_STATUSES = ("Unknown", "Supported", "Refuted")

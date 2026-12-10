@@ -47,6 +47,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import ALL_ARMS as ARMS
 from . import PROMPT_VERSION
 from .backend import BackendBase, ModelResponse
 from .candidate import Candidate, compile_candidate, extract_c_source
@@ -54,11 +55,24 @@ from .config import ExperimentConfig
 from .diff import Counterexample, diff_test, select_new
 from .ledger import Ledger, LedgerInvariantError
 from .observe import Observation
+from .planner import (
+    ACTION_IMPLEMENT_CANDIDATES,
+    ACTION_INSPECT_STATIC,
+    ACTION_PROBE_DYNAMIC,
+    ACTION_REFINE_SPEC,
+    ACTION_REPAIR_COMPILE,
+    ACTION_TERMINATE,
+    PlannerState,
+    adjudicate_planner_step,
+    allowed_actions,
+    select_next_action,
+)
 from .prompts import (
     ANALYST_PROMPT_TOKEN_UPPER_BOUND,
     ANALYST_SYSTEM,
     COMPILE_EVENT_MAX_DIAGNOSTIC,
     IMPL_SYSTEM,
+    PLANNER_SYSTEM,
     PROMPT_BUDGET_ESTIMATE,
     analyst_user,
     compile_repair_user,
@@ -66,13 +80,25 @@ from .prompts import (
     impl_initial_user,
     impl_patch_user,
     impl_spec_user,
+    impl_tournament_user,
     messages,
+    planner_user,
     select_analyst_evidence,
+    tool_assisted_analyst_user,
 )
 from .provenance import run_block as provenance_run_block
-from .targets import TargetOracle
+from .targets import DEFAULT_BIN_DIR, TargetOracle
+from .tool_agents import (
+    TOOL_DIFF,
+    TOOL_PROBE,
+    TOOL_STATIC,
+    analyze_counterexamples,
+    inspect_static,
+    run_probes,
+    select_probe_inputs,
+)
+from .tournament import TournamentInfraError, evaluate_tournament, strategies_for_k
 
-ARMS = ("A", "B", "C")
 # result statuses; ledger statuses map: ok/candidate_broken -> completed
 RESULT_OK = "ok"
 RESULT_BROKEN = "candidate_broken"
@@ -182,6 +208,10 @@ class RunContext:
     omitted_evidence: list = field(default_factory=list)
     prompt_budget_checks: list = field(default_factory=list)
     spec_deltas: list = field(default_factory=list)
+    # ---- Phase 2 coordinated multi-agent accounting (Arm D) ------------
+    tool_invocations: list = field(default_factory=list)
+    planner_decisions: list = field(default_factory=list)
+    tournaments: list = field(default_factory=list)
     # per-round compilation outcome of the round's terminal source
     round_compiles: dict = field(default_factory=dict)
     obs_seq: int = 0
@@ -1263,6 +1293,756 @@ def _disclose(ctx: RunContext, cx: Counterexample, rnd: int,
         cx.obs_id = f"{cx.cex_id}#oracle"
 
 
+def _guard_tool_analyst_prompt(
+    ctx: RunContext,
+    rnd: int,
+    *,
+    observations,
+    cexs,
+    claims,
+    events,
+    current_spec,
+    spec_version,
+    spec_sha256,
+    spec_state,
+    static_facts,
+    diff_summary,
+    runner_up_diff,
+    is_initial: bool = False,
+):
+    """Bound the serialized Arm D tool-assisted Analyst prompt before dispatch."""
+    sel, omitted = select_analyst_evidence(observations, cexs, claims, events)
+
+    def _shown() -> set[str]:
+        return {
+            o["obs_id"] for o in sel.get("observations", []) if o.get("obs_id")
+        } | {
+            c["cex_id"] for c in sel.get("counterexamples", []) if c.get("cex_id")
+        }
+
+    def render(use_tools: bool = True) -> str:
+        return tool_assisted_analyst_user(
+            [],
+            [],
+            [],
+            is_initial=is_initial,
+            compile_events=sel.get("compile_events") or None,
+            spec_state=spec_state,
+            current_spec=current_spec,
+            spec_version=spec_version,
+            spec_sha256=spec_sha256,
+            selected=sel,
+            omitted=omitted,
+            citable_ids=_shown(),
+            static_facts=static_facts if use_tools else None,
+            diff_summary=diff_summary if use_tools else None,
+            runner_up_diff=runner_up_diff if use_tools else None,
+        )
+
+    prompt = render(use_tools=True)
+    size = estimate_token_upper_bound(prompt)
+    steps = 0
+    while size > ANALYST_PROMPT_TOKEN_UPPER_BOUND and steps < 12:
+        steps += 1
+        dropped = False
+        for key in ("compile_events", "counterexamples", "observations", "claims"):
+            bucket = sel.get(key)
+            if bucket:
+                item = bucket.pop(0)
+                ident = next(
+                    (
+                        str(item[k])
+                        for k in _EVIDENCE_ID_KEYS[key]
+                        if item.get(k) is not None
+                    ),
+                    "?",
+                )
+                omitted.append(
+                    {
+                        "id": ident,
+                        "kind": _EVIDENCE_KINDS[key],
+                        "reason": "prompt_budget_guard",
+                    }
+                )
+                dropped = True
+                break
+        if not dropped:
+            prompt = render(use_tools=False)
+            size = estimate_token_upper_bound(prompt)
+            break
+        prompt = render(use_tools=True)
+        size = estimate_token_upper_bound(prompt)
+
+    shown_ids = _shown()
+    ctx.prompt_budget_checks.append(
+        {
+            "round": rnd,
+            "estimate_method": PROMPT_BUDGET_ESTIMATE,
+            "limit_upper_bound": ANALYST_PROMPT_TOKEN_UPPER_BOUND,
+            "final_size_upper_bound": size,
+            "reduction_steps": steps,
+            "omitted_count": len(omitted),
+            "evidence_ids_shown": sorted(shown_ids),
+        }
+    )
+    if size > ANALYST_PROMPT_TOKEN_UPPER_BOUND:
+        raise PromptBudgetExceeded(
+            f"analyst prompt upper-bound {size} exceeds limit "
+            f"{ANALYST_PROMPT_TOKEN_UPPER_BOUND} after {steps} "
+            "deterministic reduction step(s)"
+        )
+    ctx.omitted_evidence.extend(omitted)
+    return prompt, omitted, shown_ids
+
+
+def _run_arm_d(
+    ctx: RunContext,
+    initial_rows: list[dict[str, Any]],
+    disclosed: set[bytes],
+    recorded: dict[str, str],
+    obs_recorded: set[str],
+) -> tuple[int, Candidate | None, set[bytes] | None]:
+    """Execute Coordinated Arm D (Tool Agents + Non-Linear Planner + Tournament)."""
+    step = 0
+    synth_round = 0
+    rounds_used = 0
+    has_synthesized_round0 = False
+
+    static_facts: dict[str, Any] | None = None
+    probe_rows: list[dict[str, Any]] = []
+    probed_inputs: set[bytes] = set(ctx.initial)
+    probe_batches_run = 0
+
+    disclosed_cexps: list[Counterexample] = []
+    open_pool: list[Counterexample] = []
+    diff_summary: dict[str, Any] | None = None
+    runner_up_diff: dict[str, Any] | None = None
+    discriminator_inputs: tuple[bytes, ...] = ()
+
+    has_spec = False
+    spec_updated_since_impl = False
+    new_evidence_since_spec = True
+
+    source: str | None = None
+    candidate: Candidate | None = None
+    compile_error: str | None = None
+    last_impl_user_msg = ""
+    repair_attempts_this_round = 0
+
+    best_open_cex: int | None = None
+    last_seen_spec_version = 0
+    stagnant_rounds = 0
+    action_history: list[str] = []
+    tool_seq = 0
+    final_mismatch_ids: set[bytes] | None = None
+
+    bin_parent = Path(ctx.oracle.binary).resolve().parent
+    allowed_roots = (DEFAULT_BIN_DIR, bin_parent)
+
+    def _run_diff_and_analyze(cur_rnd: int) -> None:
+        nonlocal open_pool, final_mismatch_ids, diff_summary, new_evidence_since_spec
+        nonlocal tool_seq, best_open_cex, last_seen_spec_version, stagnant_rounds
+        if candidate is None or candidate.broken:
+            return
+        if not ctx.oracle_budget_left() or not ctx.cand_budget_left():
+            ctx.notes.append("execution budget exhausted; diff skipped")
+            return
+        cexps, _oracle_execs, c_execs = diff_test(
+            ctx.oracle,
+            candidate,
+            ctx.refinement,
+            timeout=ctx.limits.timeout_s,
+            mem_mb=ctx.limits.mem_mb,
+            out_cap=ctx.limits.out_cap_bytes,
+            oracle_cache=ctx.oracle_cache,
+        )
+        ctx.cand_execs += c_execs
+        open_pool = cexps
+        final_mismatch_ids = {c.input for c in cexps}
+
+        if cur_rnd > 0:
+            for cx in cexps:
+                if cx.input in disclosed:
+                    cid = recorded.get(cx.input.hex())
+                    if cid:
+                        ctx.ledger.bump_recurrence(cid)
+
+        fresh = _record_counterexamples(ctx, cexps, cur_rnd, recorded)
+        selected = select_new(
+            fresh, disclosed, ctx.budgets.counterexamples_per_round
+        )
+        for cx in selected:
+            disclosed.add(cx.input)
+            _disclose(ctx, cx, max(1, cur_rnd), obs_recorded)
+            disclosed_cexps.append(cx)
+        if selected:
+            new_evidence_since_spec = True
+
+        tool_seq += 1
+        tool_call_id = f"{ctx.run_id}#tool{tool_seq:03d}"
+        analyzed_target = disclosed_cexps if disclosed_cexps else fresh
+        diff_summary = analyze_counterexamples(analyzed_target)
+        diff_ev_ids = [c.cex_id for c in disclosed_cexps]
+        tool_entry = {
+            "tool_call_id": tool_call_id,
+            "step": step,
+            "round": cur_rnd,
+            "tool": TOOL_DIFF,
+            "status": "ok",
+            "oracle_execs": 0,
+            "cand_execs": 0,
+            "evidence_ids": diff_ev_ids,
+            "summary": diff_summary,
+        }
+        ctx.tool_invocations.append(tool_entry)
+        ctx.ledger.record_tool_invocation(
+            tool_call_id=tool_call_id,
+            run_id=ctx.run_id,
+            step=step,
+            round_no=cur_rnd,
+            tool_name=TOOL_DIFF,
+            status="ok",
+            oracle_execs=0,
+            cand_execs=0,
+            evidence_ids=diff_ev_ids,
+            summary=diff_summary,
+        )
+
+        if best_open_cex is None or len(open_pool) < best_open_cex:
+            best_open_cex = len(open_pool)
+            last_seen_spec_version = ctx.spec_version
+            stagnant_rounds = 0
+        elif ctx.spec_version > last_seen_spec_version:
+            last_seen_spec_version = ctx.spec_version
+            stagnant_rounds += 1
+        else:
+            stagnant_rounds += 1
+
+    while True:
+        citable_ids = tuple(
+            sorted(
+                {r["obs_id"] for r in initial_rows}
+                | {r["obs_id"] for r in probe_rows}
+                | {c.cex_id for c in disclosed_cexps}
+            )
+        )
+        calls_rem = max(0, ctx.budgets.model_calls_max_per_run - ctx.model_calls)
+        oracle_rem = max(0, ctx.budgets.oracle_exec_max_per_run - ctx.oracle.exec_count)
+        cand_rem = max(0, ctx.budgets.candidate_exec_max_per_run - ctx.cand_execs)
+        time_rem = max(
+            0.0, ctx.budgets.wall_clock_max_s_per_run - (time.time() - ctx.wall_start)
+        )
+        unprobed_rem = sum(
+            1 for x in ctx.refinement if x not in probed_inputs and x not in disclosed
+        )
+
+        pstate = PlannerState(
+            step=step,
+            round_no=synth_round,
+            calls_remaining=calls_rem,
+            oracle_execs_remaining=oracle_rem,
+            cand_execs_remaining=cand_rem,
+            time_remaining_s=time_rem,
+            static_inspected=static_facts is not None,
+            probe_batches_run=probe_batches_run,
+            unprobed_pool_remaining=unprobed_rem,
+            has_spec=has_spec,
+            spec_version=ctx.spec_version,
+            last_spec_state=ctx.last_spec_state,
+            spec_updated_since_impl=spec_updated_since_impl,
+            new_evidence_since_spec=new_evidence_since_spec,
+            has_candidate=has_synthesized_round0,
+            candidate_compiles=bool(candidate is not None and candidate.ok),
+            repair_attempts_this_round=repair_attempts_this_round,
+            repair_attempts_max=int(ctx.budgets.compile_repair_attempts),
+            open_cex_count=len(open_pool),
+            disclosed_cex_count=len(disclosed_cexps),
+            refinement_pool_size=len(ctx.refinement),
+            dominant_failure_mode=(diff_summary or {}).get("dominant_mode"),
+            fault_count=int((diff_summary or {}).get("fault_count") or 0),
+            citable_evidence_ids=citable_ids,
+            action_history=tuple(action_history),
+            stagnant_rounds=stagnant_rounds,
+            max_rounds=int(ctx.budgets.rounds_max),
+        )
+
+        legal = allowed_actions(pstate)
+        if (
+            has_synthesized_round0
+            and len(legal) > 2
+            and pstate.calls_remaining >= 4
+            and ctx.time_left()
+        ):
+            p_user = planner_user(pstate.prompt_summary(), legal, citable_ids)
+            p_resp = _model_call(
+                ctx,
+                "planner",
+                messages(PLANNER_SYSTEM, p_user),
+                synth_round,
+                {"phase": "coordination", "arm": "D", "step": step},
+            )
+            post_call_state = PlannerState(
+                **{
+                    **pstate.__dict__,
+                    "calls_remaining": max(
+                        0, ctx.budgets.model_calls_max_per_run - ctx.model_calls
+                    ),
+                }
+            )
+            decision = adjudicate_planner_step(post_call_state, p_resp.text)
+        else:
+            decision = select_next_action(pstate)
+
+        dec_dict = decision.as_dict()
+        ctx.planner_decisions.append(dec_dict)
+        ctx.ledger.record_planner_decision(
+            run_id=ctx.run_id,
+            step=step,
+            round_no=synth_round,
+            action=decision.action,
+            source=decision.source,
+            tournament_k=decision.tournament_k,
+            probe_k=decision.probe_k,
+            confidence=decision.confidence,
+            calls_remaining=max(
+                0, ctx.budgets.model_calls_max_per_run - ctx.model_calls
+            ),
+            rationale=decision.rationale,
+            evidence_ids=decision.evidence_ids,
+            state=pstate.prompt_summary(),
+        )
+        action_history.append(decision.action)
+
+        if decision.action == ACTION_TERMINATE:
+            ctx.stop_reason = decision.rationale
+            ctx.notes.append(f"planner terminate: {decision.rationale}")
+            break
+
+        if decision.action == ACTION_INSPECT_STATIC:
+            tool_seq += 1
+            tool_call_id = f"{ctx.run_id}#tool{tool_seq:03d}"
+            static_ev_id = f"{ctx.run_id}#static{tool_seq:03d}"
+            static_facts = inspect_static(
+                ctx.oracle.binary,
+                evidence_id=static_ev_id,
+                allowed_roots=allowed_roots,
+                use_external=False,
+                limits=ctx.limits,
+            )
+            ext_execs = int(static_facts.get("external_execs") or 0)
+            ctx.oracle.exec_count += ext_execs
+            tool_entry = {
+                "tool_call_id": tool_call_id,
+                "step": step,
+                "round": synth_round,
+                "tool": TOOL_STATIC,
+                "status": "ok" if not static_facts.get("error") else "error",
+                "oracle_execs": ext_execs,
+                "cand_execs": 0,
+                "evidence_ids": [static_ev_id],
+                "summary": static_facts,
+            }
+            ctx.tool_invocations.append(tool_entry)
+            ctx.ledger.record_tool_invocation(
+                tool_call_id=tool_call_id,
+                run_id=ctx.run_id,
+                step=step,
+                round_no=synth_round,
+                tool_name=TOOL_STATIC,
+                status=tool_entry["status"],
+                oracle_execs=ext_execs,
+                cand_execs=0,
+                evidence_ids=[static_ev_id],
+                summary=static_facts,
+            )
+
+        elif decision.action == ACTION_PROBE_DYNAMIC:
+            tool_seq += 1
+            tool_call_id = f"{ctx.run_id}#tool{tool_seq:03d}"
+            chosen = select_probe_inputs(
+                ctx.refinement,
+                exclude=probed_inputs | disclosed,
+                k=decision.probe_k,
+                focus=discriminator_inputs,
+            )
+            rem_oracle = max(
+                0, ctx.budgets.oracle_exec_max_per_run - ctx.oracle.exec_count
+            )
+            records, fresh_execs = run_probes(
+                ctx.oracle.binary,
+                chosen,
+                limits=ctx.limits,
+                id_prefix=f"{ctx.run_id}#obs",
+                start_index=ctx.obs_seq,
+                cache=ctx.oracle_cache,
+                allowed_roots=allowed_roots,
+                max_execs=rem_oracle,
+            )
+            ctx.oracle.exec_count += fresh_execs
+            probe_round = max(1, synth_round + (1 if has_synthesized_round0 else 0))
+            probe_ids: list[str] = []
+            for rec in records:
+                probed_inputs.add(rec.input)
+                ctx.ledger.add_observation(
+                    obs_id=rec.evidence_id,
+                    run_id=ctx.run_id,
+                    target_id=ctx.target_id,
+                    input_bytes=rec.input,
+                    obs=rec.observation,
+                    source="oracle",
+                    test_set="refinement",
+                    round_no=probe_round,
+                    seq=ctx.obs_seq,
+                )
+                ctx.obs_seq += 1
+                probe_rows.append(rec.as_row())
+                probe_ids.append(rec.evidence_id)
+            probe_batches_run += 1
+            if records:
+                new_evidence_since_spec = True
+            t_status = "ok" if len(records) == len(chosen) else "budget_capped"
+            p_summary = {
+                "requested": len(chosen),
+                "executed": len(records),
+                "fresh_oracle_execs": fresh_execs,
+                "probes": [r.summary() for r in records],
+            }
+            tool_entry = {
+                "tool_call_id": tool_call_id,
+                "step": step,
+                "round": synth_round,
+                "tool": TOOL_PROBE,
+                "status": t_status,
+                "oracle_execs": fresh_execs,
+                "cand_execs": 0,
+                "evidence_ids": probe_ids,
+                "summary": p_summary,
+            }
+            ctx.tool_invocations.append(tool_entry)
+            ctx.ledger.record_tool_invocation(
+                tool_call_id=tool_call_id,
+                run_id=ctx.run_id,
+                step=step,
+                round_no=synth_round,
+                tool_name=TOOL_PROBE,
+                status=t_status,
+                oracle_execs=fresh_execs,
+                cand_execs=0,
+                evidence_ids=probe_ids,
+                summary=p_summary,
+            )
+
+        elif decision.action == ACTION_REFINE_SPEC:
+            all_obs = initial_rows + probe_rows
+            if not has_spec:
+                user, _omitted, _shown = _guard_tool_analyst_prompt(
+                    ctx,
+                    0,
+                    observations=all_obs,
+                    cexs=[],
+                    claims=[],
+                    events=[],
+                    current_spec=None,
+                    spec_version=0,
+                    spec_sha256=None,
+                    spec_state=None,
+                    static_facts=static_facts,
+                    diff_summary=None,
+                    runner_up_diff=None,
+                    is_initial=True,
+                )
+                resp = _model_call(
+                    ctx,
+                    "analyst",
+                    messages(ANALYST_SYSTEM, user),
+                    0,
+                    {"phase": "initial_analysis", "arm": "D", "step": step},
+                )
+                parsed_spec, claims, warn = _parse_analyst_reply(resp.text)
+                if warn:
+                    ctx.notes.append(f"analyst round0: {warn}")
+                _apply_claims(ctx, claims, rnd=0)
+                if parsed_spec is None:
+                    ctx.notes.append("analyst produced no specification")
+                _apply_spec_update(ctx, parsed_spec, 0, warn)
+                has_spec = True
+                spec_updated_since_impl = True
+                new_evidence_since_spec = False
+                last_seen_spec_version = ctx.spec_version
+            else:
+                target_rnd = synth_round + 1
+                pending_events = ctx.compile_events[ctx.compile_events_delivered :]
+                user, _omitted, shown_ids = _guard_tool_analyst_prompt(
+                    ctx,
+                    target_rnd,
+                    observations=all_obs,
+                    cexs=[c.as_prompt_dict() for c in disclosed_cexps],
+                    claims=_claims_view(ctx),
+                    events=pending_events,
+                    current_spec=ctx.effective_spec,
+                    spec_version=ctx.spec_version,
+                    spec_sha256=ctx.spec_sha256,
+                    spec_state=ctx.last_spec_state,
+                    static_facts=static_facts,
+                    diff_summary=diff_summary,
+                    runner_up_diff=runner_up_diff,
+                    is_initial=False,
+                )
+                try:
+                    resp = _model_call(
+                        ctx,
+                        "analyst",
+                        messages(ANALYST_SYSTEM, user),
+                        target_rnd,
+                        {
+                            "phase": "refinement_analysis",
+                            "arm": "D",
+                            "step": step,
+                            "compile_events_delivered": len(pending_events),
+                        },
+                    )
+                except ModelCallError:
+                    ctx.spec_updates.append(
+                        {
+                            "round": target_rnd,
+                            "state": "analyst_truncated",
+                            "parse_warning": None,
+                            "spec_version": ctx.spec_version,
+                            "spec_sha256": ctx.spec_sha256,
+                        }
+                    )
+                    raise
+                ctx.compile_events_delivered = len(ctx.compile_events)
+                spec_state = _apply_delta_response(
+                    ctx, resp.text, target_rnd, shown_ids, resp.finish_reason
+                )
+                claims = _claims_from_strict_json(resp.text)
+                _apply_claims(ctx, claims, target_rnd)
+                spec_updated_since_impl = spec_state == "valid_delta_applied"
+                new_evidence_since_spec = False
+
+        elif decision.action == ACTION_IMPLEMENT_CANDIDATES:
+            if not has_synthesized_round0:
+                cur_rnd = 0
+            else:
+                synth_round += 1
+                cur_rnd = synth_round
+                rounds_used = cur_rnd
+
+            avail_calls = max(
+                0, ctx.budgets.model_calls_max_per_run - ctx.model_calls
+            )
+            k = max(1, min(decision.tournament_k, avail_calls))
+            strategies = strategies_for_k(k)
+            ver_ev = _verified_evidence_for_c(
+                initial_rows + probe_rows, disclosed_cexps
+            )
+            entrants_spec: list[tuple[str, str | None]] = []
+            entrant_prompts: list[str] = []
+            tourn_src_dir = ctx.candidates_dir / "tournaments"
+            tourn_src_dir.mkdir(parents=True, exist_ok=True)
+
+            for e_idx, strat in enumerate(strategies):
+                if e_idx > 0 and (not ctx.calls_left() or not ctx.time_left()):
+                    break
+                u_msg = impl_tournament_user(
+                    ctx.effective_spec,
+                    source,
+                    strategy=strat,
+                    entrant_index=e_idx,
+                    tournament_k=k,
+                    compile_error=(
+                        compile_error
+                        if (candidate is not None and candidate.broken)
+                        else None
+                    ),
+                    verified_evidence=ver_ev,
+                    spec_state=ctx.last_spec_state,
+                )
+                resp = _model_call(
+                    ctx,
+                    "implementer",
+                    messages(IMPL_SYSTEM, u_msg),
+                    cur_rnd,
+                    {
+                        "phase": "tournament_synthesis",
+                        "arm": "D",
+                        "step": step,
+                        "entrant": e_idx,
+                        "strategy": strat,
+                        "tournament_k": k,
+                    },
+                )
+                c_src = extract_c_source(resp.text)
+                if c_src is not None:
+                    (
+                        tourn_src_dir
+                        / f"step{step:02d}_round{cur_rnd}_cand{e_idx}_{strat}.c"
+                    ).write_text(c_src, encoding="utf-8")
+                entrants_spec.append((strat, c_src))
+                entrant_prompts.append(u_msg)
+
+            eval_bank: list[tuple[str, bytes]] = (
+                [(c.cex_id, c.input) for c in disclosed_cexps]
+                + [(r["obs_id"], r["input"]) for r in probe_rows]
+                + [(r["obs_id"], r["input"]) for r in initial_rows]
+            )
+            tourn_id = f"{ctx.run_id}#tourn{len(ctx.tournaments):02d}"
+            rem_oracle = max(
+                0, ctx.budgets.oracle_exec_max_per_run - ctx.oracle.exec_count
+            )
+            rem_cand = max(
+                0, ctx.budgets.candidate_exec_max_per_run - ctx.cand_execs
+            )
+            try:
+                outcome = evaluate_tournament(
+                    entrants_spec,
+                    eval_bank,
+                    oracle=ctx.oracle,
+                    limits=ctx.limits,
+                    workdir=ctx.candidates_dir / f"tourn_build_s{step}_r{cur_rnd}",
+                    tournament_id=tourn_id,
+                    step=step,
+                    round_no=cur_rnd,
+                    cc=ctx.cc,
+                    oracle_cache=ctx.oracle_cache,
+                    max_oracle_execs=rem_oracle,
+                    max_cand_execs=rem_cand,
+                )
+            except TournamentInfraError as exc:
+                raise RuntimeError(str(exc)) from exc
+
+            ctx.cand_execs += outcome.candidate_execs
+            ctx.compile_attempts += outcome.compile_attempts
+            ctx.compile_failures += outcome.compile_failures
+            for ent in outcome.entrants:
+                if ent.compile_attempted and not ent.compiles:
+                    ctx.compile_diagnostics.append(
+                        {
+                            "round": cur_rnd,
+                            "attempt": ent.index + 1,
+                            "strategy": ent.strategy,
+                            "stderr": (ent.compile_stderr or "")[:500],
+                        }
+                    )
+
+            tourn_dict = outcome.as_dict()
+            ctx.tournaments.append(tourn_dict)
+            win = outcome.winner
+            ctx.ledger.record_tournament(
+                tournament_id=tourn_id,
+                run_id=ctx.run_id,
+                step=step,
+                round_no=cur_rnd,
+                k_candidates=len(outcome.entrants),
+                winner_index=outcome.winner_index,
+                winner_strategy=win.strategy if win is not None else None,
+                winner_compiles=bool(win.compiles) if win is not None else False,
+                winner_passes=win.pass_count if win is not None else 0,
+                eval_inputs=outcome.eval_inputs_count,
+                oracle_execs=outcome.oracle_execs,
+                cand_execs=outcome.candidate_execs,
+                evidence_ids=outcome.evidence_ids,
+                rankings=outcome.rankings,
+                summary=tourn_dict,
+            )
+
+            prev_cand_ok = candidate is not None and candidate.ok
+            has_synthesized_round0 = True
+            repair_attempts_this_round = 0
+            spec_updated_since_impl = False
+            runner_up_diff = outcome.runner_up_diff_summary
+            discriminator_inputs = outcome.discriminator_inputs
+
+            if win is not None and win.source is not None:
+                source = win.source
+                tag = "initial" if cur_rnd == 0 else "spec"
+                _save_candidate_source(ctx, source, cur_rnd, tag)
+                candidate = win.candidate
+                compile_error = (
+                    None
+                    if (candidate is not None and candidate.ok)
+                    else (win.compile_stderr or "compile failed")
+                )
+                ctx.round_compiles[cur_rnd] = bool(
+                    candidate is not None and candidate.ok
+                )
+                last_impl_user_msg = entrant_prompts[win.index]
+            else:
+                ctx.notes.append(
+                    f"round {cur_rnd}: no tournament entrant produced a C code block"
+                )
+                ctx.round_compiles[cur_rnd] = False
+
+            _record_c_compile_events(
+                ctx, cur_rnd, candidate, previous_valid=prev_cand_ok
+            )
+            if candidate is not None and candidate.ok:
+                _run_diff_and_analyze(cur_rnd)
+
+        elif decision.action == ACTION_REPAIR_COMPILE:
+            repair_attempts_this_round += 1
+            repair_msgs = messages(
+                IMPL_SYSTEM,
+                compile_repair_user(
+                    last_impl_user_msg, compile_error or "compile failed"
+                ),
+            )
+            resp = _model_call(
+                ctx,
+                "implementer_repair",
+                repair_msgs,
+                synth_round,
+                {
+                    "phase": "targeted_repair",
+                    "arm": "D",
+                    "step": step,
+                    "repair": repair_attempts_this_round,
+                    "feedback": "compile-error-only (identical in all arms)",
+                },
+            )
+            new_src = extract_c_source(resp.text)
+            if new_src is None:
+                ctx.notes.append("repair reply contained no code block")
+            else:
+                source = new_src
+                _save_candidate_source(
+                    ctx, source, synth_round, f"repair{repair_attempts_this_round}"
+                )
+                cand = compile_candidate(
+                    source,
+                    ctx.candidates_dir / f"round{synth_round}_repair_build",
+                    name=f"repair{repair_attempts_this_round}",
+                    cc=ctx.cc,
+                )
+                if cand.infra_error:
+                    raise RuntimeError(cand.compile_stderr)
+                ctx.compile_attempts += 1
+                if cand.ok:
+                    candidate = cand
+                    compile_error = None
+                    ctx.round_compiles[synth_round] = True
+                    _run_diff_and_analyze(synth_round)
+                else:
+                    ctx.compile_failures += 1
+                    candidate = cand
+                    compile_error = cand.compile_stderr
+                    ctx.compile_diagnostics.append(
+                        {
+                            "round": synth_round,
+                            "attempt": repair_attempts_this_round,
+                            "stderr": (compile_error or "")[:500],
+                        }
+                    )
+                    _record_c_compile_events(
+                        ctx, synth_round, candidate, previous_valid=False
+                    )
+
+        step += 1
+
+    return rounds_used, candidate, final_mismatch_ids
+
+
 # --------------------------------------------------------------------------
 # main entry
 # --------------------------------------------------------------------------
@@ -1306,146 +2086,151 @@ def run_arm(ctx: RunContext) -> dict[str, Any]:
             )
             initial_rows.append(_obs_row(obs_id, obs, inp))
 
-        # ---- 2. round-0 candidate ---------------------------------------
-        if ctx.arm in ("A", "B"):
-            # byte-identical initial prompt in Arms A and B (control fairness)
-            first_user_msg = impl_initial_user(initial_rows)
-            resp = _model_call(ctx, "implementer",
-                               messages(IMPL_SYSTEM, first_user_msg), 0,
-                               {"phase": "initial", "arm": ctx.arm})
-        else:  # Arm C: ledger -> analyst -> spec -> implementer
-            # Fix C: the initial Analyst call is budget-guarded too.
-            try:
-                user, _omitted, _ids = _guard_analyst_prompt(
-                    ctx, 0, observations=initial_rows, cexs=[], claims=[],
-                    events=[], current_spec=None, spec_version=0,
-                    spec_sha256=None, spec_state=None, is_initial=True)
-            except PromptBudgetExceeded as exc:
-                ctx.notes.append(str(exc))
-                status = RESULT_ERROR
-                failure_category = CATEGORY_PROMPT_BUDGET
-                raise _RoundAbort()
-            resp = _model_call(ctx, "analyst", messages(ANALYST_SYSTEM, user), 0,
-                               {"phase": "initial_analysis", "arm": "C"})
-            spec, claims, warn = _parse_analyst_reply(resp.text)
-            if warn:
-                ctx.notes.append(f"analyst round0: {warn}")
-            _apply_claims(ctx, claims, rnd=0)
-            if spec is None:
-                ctx.notes.append("analyst produced no specification")
-            _apply_spec_update(ctx, spec, 0, warn)
-            spec = ctx.effective_spec
-            first_user_msg = impl_spec_user(
-                spec, None,
-                verified_evidence=_verified_evidence_for_c(initial_rows, []),
-                spec_state=ctx.last_spec_state)
-            resp = _model_call(ctx, "implementer",
-                               messages(IMPL_SYSTEM, first_user_msg), 0,
-                               {"phase": "initial", "arm": "C"})
-        source = extract_c_source(resp.text)
-        if source is None:
-            ctx.notes.append("round-0 reply contained no code block")
+        if ctx.arm == "D":
+            rounds_used, candidate, final_mismatch_ids = _run_arm_d(
+                ctx, initial_rows, disclosed, recorded, obs_recorded
+            )
         else:
-            _save_candidate_source(ctx, source, 0, "initial")
-        candidate, compile_error = _build_candidate(ctx, source, 0, first_user_msg)
-        ctx.round_compiles[0] = bool(candidate is not None and candidate.ok)
-        if ctx.arm == "C":
-            _record_c_compile_events(ctx, 0, candidate, previous_valid=False)
+            # ---- 2. round-0 candidate ---------------------------------------
+            if ctx.arm in ("A", "B"):
+                # byte-identical initial prompt in Arms A and B (control fairness)
+                first_user_msg = impl_initial_user(initial_rows)
+                resp = _model_call(ctx, "implementer",
+                                   messages(IMPL_SYSTEM, first_user_msg), 0,
+                                   {"phase": "initial", "arm": ctx.arm})
+            else:  # Arm C: ledger -> analyst -> spec -> implementer
+                # Fix C: the initial Analyst call is budget-guarded too.
+                try:
+                    user, _omitted, _ids = _guard_analyst_prompt(
+                        ctx, 0, observations=initial_rows, cexs=[], claims=[],
+                        events=[], current_spec=None, spec_version=0,
+                        spec_sha256=None, spec_state=None, is_initial=True)
+                except PromptBudgetExceeded as exc:
+                    ctx.notes.append(str(exc))
+                    status = RESULT_ERROR
+                    failure_category = CATEGORY_PROMPT_BUDGET
+                    raise _RoundAbort()
+                resp = _model_call(ctx, "analyst", messages(ANALYST_SYSTEM, user), 0,
+                                   {"phase": "initial_analysis", "arm": "C"})
+                spec, claims, warn = _parse_analyst_reply(resp.text)
+                if warn:
+                    ctx.notes.append(f"analyst round0: {warn}")
+                _apply_claims(ctx, claims, rnd=0)
+                if spec is None:
+                    ctx.notes.append("analyst produced no specification")
+                _apply_spec_update(ctx, spec, 0, warn)
+                spec = ctx.effective_spec
+                first_user_msg = impl_spec_user(
+                    spec, None,
+                    verified_evidence=_verified_evidence_for_c(initial_rows, []),
+                    spec_state=ctx.last_spec_state)
+                resp = _model_call(ctx, "implementer",
+                                   messages(IMPL_SYSTEM, first_user_msg), 0,
+                                   {"phase": "initial", "arm": "C"})
+            source = extract_c_source(resp.text)
+            if source is None:
+                ctx.notes.append("round-0 reply contained no code block")
+            else:
+                _save_candidate_source(ctx, source, 0, "initial")
+            candidate, compile_error = _build_candidate(ctx, source, 0, first_user_msg)
+            ctx.round_compiles[0] = bool(candidate is not None and candidate.ok)
+            if ctx.arm == "C":
+                _record_c_compile_events(ctx, 0, candidate, previous_valid=False)
 
-        # ---- 3. differential test on the refinement pool ----------------
-        disclosed_cexps: list[Counterexample] = []
+            # ---- 3. differential test on the refinement pool ----------------
+            disclosed_cexps: list[Counterexample] = []
 
-        def run_diff() -> list[Counterexample]:
+            def run_diff() -> list[Counterexample]:
+                if candidate is None or candidate.broken:
+                    return []
+                if not ctx.oracle_budget_left() or not ctx.cand_budget_left():
+                    ctx.notes.append("execution budget exhausted; diff skipped")
+                    return []
+                cexps, _oracle_execs, c_execs = diff_test(
+                    ctx.oracle, candidate, ctx.refinement,
+                    timeout=ctx.limits.timeout_s, mem_mb=ctx.limits.mem_mb,
+                    out_cap=ctx.limits.out_cap_bytes,
+                    oracle_cache=ctx.oracle_cache)
+                ctx.cand_execs += c_execs
+                return cexps
+
+            pool = run_diff()
+            if candidate is not None and not candidate.broken:
+                final_mismatch_ids = {c.input for c in pool}
+            else:
+                final_mismatch_ids = None
+            # Round-0 counterexamples are RECORDED only.  They reach any model
+            # role solely through the per-round disclosure cap (select_new).
+            _record_counterexamples(ctx, pool, 0, recorded)
             if candidate is None or candidate.broken:
-                return []
-            if not ctx.oracle_budget_left() or not ctx.cand_budget_left():
-                ctx.notes.append("execution budget exhausted; diff skipped")
-                return []
-            cexps, _oracle_execs, c_execs = diff_test(
-                ctx.oracle, candidate, ctx.refinement,
-                timeout=ctx.limits.timeout_s, mem_mb=ctx.limits.mem_mb,
-                out_cap=ctx.limits.out_cap_bytes,
-                oracle_cache=ctx.oracle_cache)
-            ctx.cand_execs += c_execs
-            return cexps
+                ctx.notes.append("round-0 candidate does not compile")
 
-        pool = run_diff()
-        if candidate is not None and not candidate.broken:
-            final_mismatch_ids = {c.input for c in pool}
-        else:
-            final_mismatch_ids = None
-        # Round-0 counterexamples are RECORDED only.  They reach any model
-        # role solely through the per-round disclosure cap (select_new).
-        _record_counterexamples(ctx, pool, 0, recorded)
-        if candidate is None or candidate.broken:
-            ctx.notes.append("round-0 candidate does not compile")
-
-        # ---- 4. refinement rounds (Arms B and C only) -------------------
-        if ctx.arm == "A":
-            rounds_used = 0
-        else:
-            for rnd in range(1, ctx.budgets.rounds_max + 1):
-                if not ctx.time_left():
-                    ctx.notes.append("wall-clock budget exhausted before round")
-                    break
-                if not ctx.cand_budget_left():
-                    ctx.notes.append("candidate-execution budget exhausted")
-                    break
-                # re-evaluate the current candidate over the refinement pool
-                if candidate is not None and not candidate.broken:
-                    pool = run_diff()
-                    final_mismatch_ids = {c.input for c in pool}
-                    # recurrence tracking for already-disclosed mismatches
-                    for cx in pool:
-                        if cx.input in disclosed:
-                            cid = recorded.get(cx.input.hex())
-                            if cid:
-                                ctx.ledger.bump_recurrence(cid)
-                    fresh = _record_counterexamples(ctx, pool, rnd, recorded)
-                else:
-                    fresh = []  # broken candidate: feedback = compile error
-
-                selected = select_new(fresh, disclosed,
-                                      ctx.budgets.counterexamples_per_round)
-                has_compile_error = candidate is None or candidate.broken
-                if not selected and not has_compile_error:
-                    break  # converged: no new counterexamples
-                rounds_used = rnd
-                if selected:
-                    for cx in selected:
-                        disclosed.add(cx.input)
-                        _disclose(ctx, cx, rnd, obs_recorded)
-                        disclosed_cexps.append(cx)
-                if not ctx.calls_left() or not ctx.time_left():
-                    ctx.notes.append("budget exhausted before refinement call")
-                    status = RESULT_BUDGET
-                    break
-
-                # ---- feedback to the model, per arm ----------------------
-                if ctx.arm == "B":
-                    candidate, compile_error, abort = _b_refinement_exchange(
-                        ctx, rnd, selected, source, candidate, compile_error,
-                        has_compile_error)
-                    if abort is not None:
-                        if abort.note:
-                            ctx.notes.append(abort.note)
-                        if abort.status is not None:
-                            status = abort.status
-                            failure_category = abort.category or failure_category
+            # ---- 4. refinement rounds (Arms B and C only) -------------------
+            if ctx.arm == "A":
+                rounds_used = 0
+            else:
+                for rnd in range(1, ctx.budgets.rounds_max + 1):
+                    if not ctx.time_left():
+                        ctx.notes.append("wall-clock budget exhausted before round")
                         break
-                else:  # Arm C: analyst mediates through the ledger + spec
-                    spec, source, candidate, compile_error, abort = \
-                        _c_refinement_exchange(
-                            ctx, rnd, initial_rows, disclosed_cexps, selected,
-                            spec, source, candidate, compile_error,
+                    if not ctx.cand_budget_left():
+                        ctx.notes.append("candidate-execution budget exhausted")
+                        break
+                    # re-evaluate the current candidate over the refinement pool
+                    if candidate is not None and not candidate.broken:
+                        pool = run_diff()
+                        final_mismatch_ids = {c.input for c in pool}
+                        # recurrence tracking for already-disclosed mismatches
+                        for cx in pool:
+                            if cx.input in disclosed:
+                                cid = recorded.get(cx.input.hex())
+                                if cid:
+                                    ctx.ledger.bump_recurrence(cid)
+                        fresh = _record_counterexamples(ctx, pool, rnd, recorded)
+                    else:
+                        fresh = []  # broken candidate: feedback = compile error
+
+                    selected = select_new(fresh, disclosed,
+                                          ctx.budgets.counterexamples_per_round)
+                    has_compile_error = candidate is None or candidate.broken
+                    if not selected and not has_compile_error:
+                        break  # converged: no new counterexamples
+                    rounds_used = rnd
+                    if selected:
+                        for cx in selected:
+                            disclosed.add(cx.input)
+                            _disclose(ctx, cx, rnd, obs_recorded)
+                            disclosed_cexps.append(cx)
+                    if not ctx.calls_left() or not ctx.time_left():
+                        ctx.notes.append("budget exhausted before refinement call")
+                        status = RESULT_BUDGET
+                        break
+
+                    # ---- feedback to the model, per arm ----------------------
+                    if ctx.arm == "B":
+                        candidate, compile_error, abort = _b_refinement_exchange(
+                            ctx, rnd, selected, source, candidate, compile_error,
                             has_compile_error)
-                    if abort is not None:
-                        if abort.note:
-                            ctx.notes.append(abort.note)
-                        if abort.status is not None:
-                            status = abort.status
-                            failure_category = abort.category or failure_category
-                        break
+                        if abort is not None:
+                            if abort.note:
+                                ctx.notes.append(abort.note)
+                            if abort.status is not None:
+                                status = abort.status
+                                failure_category = abort.category or failure_category
+                            break
+                    else:  # Arm C: analyst mediates through the ledger + spec
+                        spec, source, candidate, compile_error, abort = \
+                            _c_refinement_exchange(
+                                ctx, rnd, initial_rows, disclosed_cexps, selected,
+                                spec, source, candidate, compile_error,
+                                has_compile_error)
+                        if abort is not None:
+                            if abort.note:
+                                ctx.notes.append(abort.note)
+                            if abort.status is not None:
+                                status = abort.status
+                                failure_category = abort.category or failure_category
+                            break
 
         # ---- 5. counterexample resolution status -------------------------
         if final_mismatch_ids is not None:
@@ -1556,6 +2341,9 @@ def run_arm(ctx: RunContext) -> dict[str, Any]:
         "prompt_budget_checks": ctx.prompt_budget_checks,
         "compile_events": ctx.compile_events,
         "compile_events_delivered": ctx.compile_events_delivered,
+        "tool_invocations": ctx.tool_invocations,
+        "planner_decisions": ctx.planner_decisions,
+        "tournaments": ctx.tournaments,
         "stop_reason": ctx.stop_reason,
         "provenance": provenance_run_block(ctx.provenance),
         "failure_category": failure_category,

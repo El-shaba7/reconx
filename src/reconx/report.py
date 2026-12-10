@@ -38,12 +38,12 @@ import statistics
 from pathlib import Path
 from typing import Any
 
+from . import ALL_ARMS as ARMS
 from .arms import RESULT_BROKEN, RESULT_BUDGET, RESULT_OK
 from .config import ExperimentConfig
 from .prompts import PROMPT_VERSION
 from .verify import cell_id, expected_cells
 
-ARMS = ("A", "B", "C")
 _CELL_RE = re.compile(r"^arm([A-Za-z0-9]+)_rep(\d+)$")
 
 
@@ -329,7 +329,14 @@ def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
         }
     # paired target-wise comparisons
     pairs: dict[str, Any] = {}
-    for x, y in (("C", "A"), ("B", "A"), ("C", "B")):
+    for x, y in (
+        ("C", "A"),
+        ("B", "A"),
+        ("C", "B"),
+        ("D", "A"),
+        ("D", "B"),
+        ("D", "C"),
+    ):
         if x in summary["arms"] and y in summary["arms"]:
             px = summary["arms"][x]["per_target_final"]
             py = summary["arms"][y]["per_target_final"]
@@ -364,9 +371,13 @@ def decide(cfg: ExperimentConfig, agg: dict[str, Any],
     if data.get("nonexperimental"):
         return {
             "decision": "NON-EXPERIMENTAL",
-            "rationale": ["one or more arms used the deterministic mock backend; "
-                          "results are pipeline evidence only and are inadmissible "
-                          "for the go/no-go decision"],
+            "rationale": [
+                (
+                    "one or more arms used the deterministic mock backend; "
+                    "results are pipeline evidence only and are inadmissible "
+                    "for the go/no-go decision"
+                )
+            ],
         }
     arms_present = set(agg.get("arms", {}))
     missing = [a for a in cfg.arms if a not in arms_present]
@@ -547,14 +558,18 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- model: `{report['model']}`  | prompts: `{report['prompt_version']}`",
         f"- targets: {', '.join(p['targets'])}",
         f"- arms: {', '.join(p['arms'])} | reps: {p['repetitions']}",
-        f"- splits per target: {p['splits']['initial']} initial / "
-        f"{p['splits']['refinement']} refinement / {p['splits']['heldout']} held-out",
+        (
+            f"- splits per target: {p['splits']['initial']} initial / "
+            f"{p['splits']['refinement']} refinement / {p['splits']['heldout']} held-out"
+        ),
         f"- comparison: {p['comparison']}",
         "",
         "## Held-out exact agreement (PRIMARY: intention-to-treat, all planned cells)",
-        "_A cell with a terminal candidate contributes its measured held-out "
-        "agreement (0.0 if uncompilable); a NO_CANDIDATE cell contributes the "
-        "predefined 0.0. Both stay in the denominator._",
+        (
+            "_A cell with a terminal candidate contributes its measured held-out "
+            "agreement (0.0 if uncompilable); a NO_CANDIDATE cell contributes the "
+            "predefined 0.0. Both stay in the denominator._"
+        ),
     ]
     for arm in ARMS:
         s = agg.get("arms", {}).get(arm)
