@@ -339,6 +339,7 @@ def run_ctap_ablation(
     ensure_built: bool = True,
     progress: bool = True,
     agent_mode: str = AGENT_MODE_DETERMINISTIC,
+    deep_re: bool = False,
 ) -> dict[str, Any]:
     """Execute paired ``without_ctap`` and ``with_ctap`` Arm D experiments and write reports."""
     effective_agent_mode = normalize_agent_mode(agent_mode)
@@ -369,6 +370,7 @@ def run_ctap_ablation(
     backend_no = factory(cfg_no)
     backend_yes = factory(cfg_yes)
 
+    re_cache_dir = ablation_root / "re_cache"
     run_experiment(
         cfg_no,
         ablation_root,
@@ -378,6 +380,8 @@ def run_ctap_ablation(
         progress=progress,
         ctap_enabled=False,
         agent_mode=effective_agent_mode,
+        deep_re=deep_re,
+        deep_re_cache_dir=re_cache_dir,
     )
     evaluate_experiment(cfg_no, no_dir)
     build_report(cfg_no, no_dir)
@@ -392,6 +396,8 @@ def run_ctap_ablation(
         progress=progress,
         ctap_enabled=True,
         agent_mode=effective_agent_mode,
+        deep_re=deep_re,
+        deep_re_cache_dir=re_cache_dir,
     )
     evaluate_experiment(cfg_yes, yes_dir)
     build_report(cfg_yes, yes_dir)

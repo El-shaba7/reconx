@@ -424,3 +424,19 @@ for multi-agent coordination research:
   parity, per-agent cap checks) from **Empirical Observations**, labeling `mock`
   runs as `NON-EXPERIMENTAL` and real LLM runs as `EXPERIMENTAL (real LLM
   backend)` (with small-sample caveats when `targets < 3` or `reps < 3`).
+* **Resumable 5-condition benchmark (`benchmark`) & `--deep-re` (Phase 6):**
+  `run_full_benchmark` / `python -m reconx benchmark` compares `arm_a`, `arm_b`,
+  `arm_c`, `arm_d_without_ctap`, and `arm_d_with_ctap` under identical seeds,
+  byte-disjoint splits, and matched budgets, with `--resume` cell skipping,
+  optional `--deep-re` Round-0 SHA-256-cached pre-analysis, and
+  `verify_benchmark_suite` validation.
+  paired `without_ctap` (`ctap_enabled=False`, zero cross-agent pool adoption)
+  vs `with_ctap` (`ctap_enabled=True`, shared pool adoption/reuse) runs under
+  identical 5-agent budgets, `agent_mode` (`"deterministic"` default or opt-in
+  `"llm"` bounded by `AgentBudgetPolicy`), and shared byte-disjoint splits.
+  `GeminiBackend` (`--backend gemini`) resolves keys strictly from
+  `GEMINI_API_KEY` or `.secrets/gemini_api_key.txt`. Its JSON/Markdown reports
+  strictly separate **Engineering Correctness** (`verify_artifacts`, ledger
+  parity, per-agent cap checks) from **Empirical Observations**, labeling `mock`
+  runs as `NON-EXPERIMENTAL` and real LLM runs as `EXPERIMENTAL (real LLM
+  backend)` (with small-sample caveats when `targets < 3` or `reps < 3`).

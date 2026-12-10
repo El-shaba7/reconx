@@ -185,8 +185,13 @@ multi-agent arm outside the frozen confirmatory A/B/C pilot (`config/pilot.json`
      evaluated-input parity, zero faults, source byte size, and `code_sha256`.
    - `REPAIR_COMPILE` dispatches targeted `implementer_repair` compiler-error
      recovery.
+   - `--deep-re` enables opt-in Round-0 SHA-256-cached `run_deep_re_preanalysis()`
+     (running `rizin` / `ghidra` at most once per binary SHA-256), feeding
+     sanitized structural hints into `evidence_context` for `agt-static` and
+     `agt-analyst`.
    - `NON-EXPERIMENTAL` mock ablation (`reconx ablate-ctap --backend mock`)
-     validates engineering invariants only, never empirical CTAP superiority.
+     and mock benchmarks (`reconx benchmark --backend mock`) validate
+     engineering invariants only, never empirical CTAP superiority.
 
 ---
 

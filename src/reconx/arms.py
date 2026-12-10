@@ -105,6 +105,7 @@ from .tool_agents import (
     TOOL_STATIC,
     analyze_counterexamples,
     inspect_static,
+    run_deep_re_preanalysis,
     run_probes,
     select_probe_inputs,
 )
@@ -229,9 +230,12 @@ class RunContext:
     tool_invocations: list = field(default_factory=list)
     planner_decisions: list = field(default_factory=list)
     tournaments: list = field(default_factory=list)
-    # ---- Phase 3–5 CTAP runtime, ablation & LLM-agent controls (Arm D) --
+    # ---- Phase 3–6 CTAP runtime, ablation, LLM & deep RE controls (Arm D)
     ctap_enabled: bool = True
     fuzz_probes_enabled: bool = False
+    deep_re: bool = False
+    deep_re_cache_dir: Path | None = None
+    deep_re_summary: dict | None = None
     agent_mode: str = AGENT_MODE_DETERMINISTIC
     agent_budget_policy: AgentBudgetPolicy | None = None
     agent_llm_usage: dict | None = None
@@ -1558,6 +1562,47 @@ def _run_arm_d(
     ctap_pool = ActionPool(ctx.run_id, agent_registry)
     ctap_recent_refs: list[str] = []
 
+    deep_re_facts: dict[str, Any] | None = None
+    if ctx.deep_re:
+        re_cache = ctx.deep_re_cache_dir or (ctx.out_dir.parents[1] / "re_cache")
+        tool_seq += 1
+        re_tool_call_id = f"{ctx.run_id}#tool{tool_seq:03d}"
+        re_ev_id = f"{ctx.run_id}#deepre{tool_seq:03d}"
+        deep_re_facts = run_deep_re_preanalysis(
+            ctx.oracle.binary,
+            cache_dir=re_cache,
+            evidence_id=re_ev_id,
+            allowed_roots=allowed_roots,
+            limits=ctx.limits,
+        )
+        ctx.deep_re_summary = deep_re_facts
+        re_execs = int(deep_re_facts.get("external_execs") or 0)
+        ctx.oracle.exec_count += re_execs
+        re_entry = {
+            "tool_call_id": re_tool_call_id,
+            "step": 0,
+            "round": 0,
+            "tool": TOOL_STATIC,
+            "status": "ok" if deep_re_facts.get("available") else "unavailable",
+            "oracle_execs": re_execs,
+            "cand_execs": 0,
+            "evidence_ids": [re_ev_id],
+            "summary": deep_re_facts,
+        }
+        ctx.tool_invocations.append(re_entry)
+        ctx.ledger.record_tool_invocation(
+            tool_call_id=re_tool_call_id,
+            run_id=ctx.run_id,
+            step=0,
+            round_no=0,
+            tool_name=TOOL_STATIC,
+            status=re_entry["status"],
+            oracle_execs=re_execs,
+            cand_execs=0,
+            evidence_ids=[re_ev_id],
+            summary=deep_re_facts,
+        )
+
     def _run_diff_and_analyze(cur_rnd: int) -> None:
         nonlocal open_pool, final_mismatch_ids, diff_summary, new_evidence_since_spec
         nonlocal tool_seq, best_open_cex, last_seen_spec_version, stagnant_rounds
@@ -1738,6 +1783,22 @@ def _run_arm_d(
                         if static_facts
                         else None
                     ),
+                    "deep_re": (
+                        {
+                            "evidence_id": deep_re_facts.get("evidence_id"),
+                            "tools_used": deep_re_facts.get("tools_used"),
+                            "cfg_summary": deep_re_facts.get("cfg_summary"),
+                            "functions": list(deep_re_facts.get("functions") or [])[:8],
+                            "immediate_constants": list(
+                                deep_re_facts.get("immediate_constants") or []
+                            )[:8],
+                            "pseudoc_hints": list(
+                                deep_re_facts.get("pseudoc_hints") or []
+                            )[:6],
+                        }
+                        if deep_re_facts
+                        else None
+                    ),
                     "failure_clusters": (
                         {
                             "n_counterexamples": diff_summary.get("n_counterexamples"),
@@ -1895,6 +1956,13 @@ def _run_arm_d(
                 use_external=False,
                 limits=ctx.limits,
             )
+            if deep_re_facts is not None:
+                static_facts["deep_re"] = {
+                    "evidence_id": deep_re_facts.get("evidence_id"),
+                    "tools_used": deep_re_facts.get("tools_used"),
+                    "cfg_summary": deep_re_facts.get("cfg_summary"),
+                    "pseudoc_hints": list(deep_re_facts.get("pseudoc_hints") or [])[:6],
+                }
             ext_execs = int(static_facts.get("external_execs") or 0)
             ctx.oracle.exec_count += ext_execs
             tool_entry = {
@@ -2722,6 +2790,8 @@ def run_arm(ctx: RunContext) -> dict[str, Any]:
         "planner_decisions": ctx.planner_decisions,
         "tournaments": ctx.tournaments,
         "ctap_enabled": bool(ctx.ctap_enabled) if ctx.arm == "D" else None,
+        "deep_re": bool(ctx.deep_re) if ctx.arm == "D" else False,
+        "deep_re_summary": ctx.deep_re_summary if ctx.arm == "D" else None,
         "agent_mode": ctx.agent_mode if ctx.arm == "D" else None,
         "agent_llm_usage": ctx.agent_llm_usage if ctx.arm == "D" else None,
         "action_instances": ctx.action_instances,

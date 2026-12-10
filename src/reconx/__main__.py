@@ -11,6 +11,8 @@
                                                  (smoke -> eval -> report)
     python -m reconx ablate-ctap [--config C]    paired exploratory Arm D ablation
                                                  (without CTAP vs with CTAP)
+    python -m reconx benchmark [--config C]      resumable 5-condition empirical benchmark
+                                                 (A, B, C, D without CTAP, D with CTAP)
 
 The run command refuses to start an experimental (real-model) run when no
 endpoint is configured; it never silently substitutes a mock backend.
@@ -88,6 +90,7 @@ def cmd_run(args) -> int:
     if args.reps is not None:
         cfg.repetitions = args.reps
     agent_mode = normalize_agent_mode(getattr(args, "agent_mode", AGENT_MODE_DETERMINISTIC))
+    deep_re = bool(getattr(args, "deep_re", False))
     if args.backend == "pi":
         cfg.backend.kind = "pi"
     elif args.backend == "gemini":
@@ -117,6 +120,7 @@ def cmd_run(args) -> int:
             _runs_root_for(args, cfg),
             backend=backend,
             agent_mode=agent_mode,
+            deep_re=deep_re,
         )
     except BackendError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -232,6 +236,7 @@ def cmd_ablate_ctap(args) -> int:
     agent_mode = normalize_agent_mode(
         getattr(args, "agent_mode", AGENT_MODE_DETERMINISTIC)
     )
+    deep_re = bool(getattr(args, "deep_re", False))
     if args.backend == "pi":
         cfg.backend.kind = "pi"
     elif args.backend == "gemini":
@@ -260,7 +265,9 @@ def cmd_ablate_ctap(args) -> int:
         )
     runs_root = _runs_root_for(args, cfg)
     try:
-        report = run_ctap_ablation(cfg, runs_root, agent_mode=agent_mode)
+        report = run_ctap_ablation(
+            cfg, runs_root, agent_mode=agent_mode, deep_re=deep_re
+        )
     except BackendError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -281,6 +288,90 @@ def cmd_ablate_ctap(args) -> int:
     return 0 if eng["ok"] else 1
 
 
+def cmd_benchmark(args) -> int:
+    """Resumable 5-condition empirical benchmark across A, B, C, D-noCTAP, D+CTAP."""
+    from .agent_runtime import AGENT_MODE_DETERMINISTIC, normalize_agent_mode
+    from .backend import DEFAULT_GEMINI_MODEL, BackendError
+    from .benchmark import run_full_benchmark
+    from .verify import frozen_token_budget
+
+    if args.config is None and args.backend == "mock":
+        cfg = smoke_config()
+        cfg.experiment_id = "benchmark_mock"
+    else:
+        cfg = load_config(args.config)
+    frozen_tok, _ = frozen_token_budget()
+    if isinstance(frozen_tok, int) and args.config is None:
+        cfg.backend.max_tokens = frozen_tok
+
+    if args.targets:
+        cfg.targets = [t.strip() for t in args.targets.split(",") if t.strip()]
+    if args.reps is not None:
+        cfg.repetitions = args.reps
+    agent_mode = normalize_agent_mode(
+        getattr(args, "agent_mode", AGENT_MODE_DETERMINISTIC)
+    )
+    deep_re = bool(getattr(args, "deep_re", False))
+    resume = bool(getattr(args, "resume", False))
+
+    if args.backend == "pi":
+        cfg.backend.kind = "pi"
+    elif args.backend == "gemini":
+        cfg.backend.kind = "gemini"
+        env_gemini_model = os.environ.get("RECONX_GEMINI_MODEL", "").strip()
+        if env_gemini_model:
+            cfg.backend.model = env_gemini_model
+        elif not cfg.backend.model or cfg.backend.model == "mock-backend-v1":
+            cfg.backend.model = DEFAULT_GEMINI_MODEL
+    elif args.backend == "mock":
+        cfg.backend.kind = "mock"
+        if not cfg.backend.model:
+            cfg.backend.model = "mock-backend-v1"
+
+    if cfg.backend.kind != "mock" and not cfg.backend.configured:
+        print(
+            "ERROR: no model endpoint configured (RECON_BASE_URL/RECON_MODEL). "
+            "Pass --backend mock for a NON-EXPERIMENTAL offline benchmark check.",
+            file=sys.stderr,
+        )
+        return 2
+    if cfg.backend.kind == "mock":
+        print(
+            "WARNING: running 5-condition benchmark with the NON-EXPERIMENTAL mock backend; "
+            "results verify engineering invariants only.",
+            file=sys.stderr,
+        )
+
+    runs_root = Path(args.runs_root) if args.runs_root else None
+    try:
+        report = run_full_benchmark(
+            cfg,
+            runs_root,
+            agent_mode=agent_mode,
+            deep_re=deep_re,
+            resume=resume,
+        )
+    except BackendError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    eng = report["engineering_correctness"]
+    emp = report["empirical_observations"]
+    broot = Path(report["benchmark_root"])
+    print(
+        f"verify_benchmark_suite: {'OK' if eng['ok'] else 'FAILED'} "
+        f"(evidence_tier={report['evidence_tier']})"
+    )
+    print(
+        "paired_deltas: "
+        f"D+CTAP-D_noCTAP={emp['paired_deltas']['arm_d_with_ctap_minus_without_ctap_pp']:+.3f}pp, "
+        f"D+CTAP-C={emp['paired_deltas']['arm_d_with_ctap_minus_arm_c_pp']:+.3f}pp"
+    )
+    print(f"benchmark JSON -> {broot / 'benchmark_report.json'}")
+    print(f"benchmark MD   -> {broot / 'benchmark_report.md'}")
+    return 0 if eng["ok"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="reconx", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -295,6 +386,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="force backend: mock (NON-EXPERIMENTAL), pi, or gemini")
     p.add_argument("--agent-mode", default="deterministic", choices=["deterministic", "llm"],
                    help="Arm D CTAP agent policy mode (default: deterministic)")
+    p.add_argument("--deep-re", action="store_true",
+                   help="enable Round-0 SHA-256-cached deep RE pre-analysis in Arm D")
     p.set_defaults(func=cmd_run)
     p = sub.add_parser("eval"); _add_config_arg(p); p.set_defaults(func=cmd_eval)
     p = sub.add_parser("report"); _add_config_arg(p); p.set_defaults(func=cmd_report)
@@ -316,7 +409,38 @@ def main(argv: list[str] | None = None) -> int:
         choices=["deterministic", "llm"],
         help="Arm D CTAP agent policy mode (default: deterministic)",
     )
+    p.add_argument(
+        "--deep-re",
+        action="store_true",
+        help="enable Round-0 SHA-256-cached deep RE pre-analysis in Arm D",
+    )
     p.set_defaults(func=cmd_ablate_ctap)
+    p = sub.add_parser("benchmark"); _add_config_arg(p)
+    p.add_argument("--targets", default=None, help="comma-separated target subset")
+    p.add_argument("--reps", type=int, default=None, help="override repetitions")
+    p.add_argument(
+        "--backend",
+        default=None,
+        choices=["mock", "pi", "gemini"],
+        help="force backend: mock (NON-EXPERIMENTAL), pi, or gemini",
+    )
+    p.add_argument(
+        "--agent-mode",
+        default="deterministic",
+        choices=["deterministic", "llm"],
+        help="Arm D CTAP agent policy mode (default: deterministic)",
+    )
+    p.add_argument(
+        "--deep-re",
+        action="store_true",
+        help="enable Round-0 SHA-256-cached deep RE pre-analysis in Arm D",
+    )
+    p.add_argument(
+        "--resume",
+        action="store_true",
+        help="skip already-completed and verified (target, condition, rep) cells",
+    )
+    p.set_defaults(func=cmd_benchmark)
 
     args = ap.parse_args(argv)
     return args.func(args)

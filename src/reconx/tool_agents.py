@@ -69,6 +69,11 @@ DISASM_OUT_CAP = 65536
 DISASM_MAX_CONSTANTS = 24
 DISASM_MAX_SNIPPET_LINES = 16
 DISASM_MAX_LINE_CHARS = 96
+DEEP_RE_TIMEOUT_S = 15.0
+DEEP_RE_GHIDRA_TIMEOUT_S = 60.0
+DEEP_RE_MAX_FUNCTIONS = 32
+DEEP_RE_MAX_TEXT_CHARS = 1024
+DEEP_RE_MAX_HINTS = 16
 
 # ---- dynamic probe & mutation fuzz bounds ---------------------------------
 PROBE_PREVIEW_BYTES = 64
@@ -449,19 +454,27 @@ def _parse_objdump_disassembly(text: str, binary: Path) -> dict[str, Any]:
     branch_count = 0
     call_count = 0
     compare_count = 0
+    insn_count = 0
     constants: dict[str, None] = {}
+    functions: list[dict[str, Any]] = []
     snippet: list[str] = []
 
     for raw_line in text.splitlines():
         line = raw_line.rstrip()
         if not line:
             continue
-        if _OBJDUMP_FUNC_RE.match(line):
+        fm = _OBJDUMP_FUNC_RE.match(line)
+        if fm:
             func_count += 1
+            if len(functions) < DEEP_RE_MAX_FUNCTIONS:
+                raw_fn = fm.group(1)
+                safe_fn = "<redacted>" if _is_sensitive_string(raw_fn) else raw_fn[:48]
+                functions.append({"name": safe_fn, "offset": line.split()[0]})
             continue
         m = _OBJDUMP_INSN_RE.match(line)
         if not m:
             continue
+        insn_count += 1
         addr, mnem, operands_raw = m.group(1), m.group(2), (m.group(3) or "").strip()
         is_call = _is_call_mnemonic(mnem)
         is_branch = _is_branch_mnemonic(mnem)
@@ -490,15 +503,17 @@ def _parse_objdump_disassembly(text: str, binary: Path) -> dict[str, Any]:
 
     return {
         "function_count": func_count,
+        "instruction_count": insn_count,
         "branch_count": branch_count,
         "call_count": call_count,
         "compare_count": compare_count,
         "immediate_constants": list(constants),
+        "functions": functions,
         "snippet": snippet,
     }
 
 
-def _parse_rizin_aflj(text: str) -> dict[str, Any]:
+def _parse_rizin_aflj(text: str, binary: Path | None = None) -> dict[str, Any]:
     try:
         parsed = json.loads(text.strip() or "[]")
     except ValueError:
@@ -508,24 +523,51 @@ def _parse_rizin_aflj(text: str) -> dict[str, Any]:
     func_count = 0
     call_count = 0
     branch_count = 0
+    insn_count = 0
+    functions: list[dict[str, Any]] = []
     snippet: list[str] = []
     for item in parsed:
         if not isinstance(item, dict):
             continue
         func_count += 1
-        call_count += int(item.get("outdegree") or 0)
-        branch_count += max(0, int(item.get("nbbs") or 1) - 1)
+        outdeg = int(item.get("outdegree") or 0)
+        nbbs = int(item.get("nbbs") or 0)
+        ninstrs = int(item.get("ninstrs") or 0)
+        edges = int(item.get("edges") or 0)
+        call_count += outdeg
+        branch_count += max(0, nbbs - 1)
+        insn_count += ninstrs
+        off = int(item.get("offset") or 0)
+        size = int(item.get("size") or 0)
+        raw_name = str(item.get("name") or f"fcn.{off:x}")
+        if binary is not None:
+            raw_name = raw_name.replace(str(binary), "<binary>").replace(binary.name, "<binary>")
+        safe_name = "<redacted>" if _is_sensitive_string(raw_name) else raw_name[:48]
+        if len(functions) < DEEP_RE_MAX_FUNCTIONS:
+            functions.append(
+                {
+                    "name": safe_name,
+                    "offset": f"0x{off:x}",
+                    "size": size,
+                    "nbbs": nbbs,
+                    "ninstrs": ninstrs,
+                    "edges": edges,
+                }
+            )
         if len(snippet) < DISASM_MAX_SNIPPET_LINES:
-            off = int(item.get("offset") or 0)
-            size = int(item.get("size") or 0)
-            nbbs = int(item.get("nbbs") or 0)
-            snippet.append(f"0x{off:x}: func size={size} bbs={nbbs}"[:DISASM_MAX_LINE_CHARS])
+            snippet.append(
+                f"0x{off:x}: {safe_name} size={size} bbs={nbbs} insns={ninstrs}"[
+                    :DISASM_MAX_LINE_CHARS
+                ]
+            )
     return {
         "function_count": func_count,
+        "instruction_count": insn_count,
         "branch_count": branch_count,
         "call_count": call_count,
         "compare_count": 0,
         "immediate_constants": [],
+        "functions": functions,
         "snippet": snippet,
     }
 
@@ -538,25 +580,17 @@ def inspect_disassembly(
     limits: ProcessLimits | None = None,
     prefer_rizin: bool = False,
 ) -> dict[str, Any]:
-    """Bounded, path-free static disassembly feature extraction via ``run_observed``."""
+    """Bounded, path-free static disassembly feature extraction via ``run_observed``.
+
+    When ``rizin`` is installed, extracts structured JSON function lists (``aflj``)
+    alongside ``objdump`` instruction/branch/constant summaries.
+    """
     resolved = resolve_tool_binary(binary, allowed_roots)
     tool_paths = _resolve_re_tool_paths()
-    chosen_tool: str | None = None
-    argv: list[str] | None = None
-
     rizin_exe = tool_paths["rizin"][0]
     objdump_exe = tool_paths["objdump"][0]
-    if prefer_rizin and rizin_exe is not None:
-        chosen_tool = "rizin"
-        argv = [rizin_exe, "-2", "-q", "-c", "aaa; aflj", str(resolved)]
-    elif objdump_exe is not None:
-        chosen_tool = "objdump"
-        argv = [objdump_exe, "-d", "--no-show-raw-insn", str(resolved)]
-    elif rizin_exe is not None:
-        chosen_tool = "rizin"
-        argv = [rizin_exe, "-2", "-q", "-c", "aaa; aflj", str(resolved)]
 
-    if argv is None or chosen_tool is None:
+    if rizin_exe is None and objdump_exe is None:
         return {
             "evidence_id": evidence_id,
             "available": False,
@@ -566,10 +600,12 @@ def inspect_disassembly(
             "output_limit": False,
             "execs": 0,
             "function_count": 0,
+            "instruction_count": 0,
             "branch_count": 0,
             "call_count": 0,
             "compare_count": 0,
             "immediate_constants": [],
+            "functions": [],
             "snippet": [],
         }
 
@@ -584,30 +620,272 @@ def inspect_disassembly(
         if limits is not None
         else DISASM_OUT_CAP
     )
-    obs = run_observed(
-        argv,
-        b"",
-        timeout_s=timeout_s,
-        mem_mb=mem_mb,
-        out_cap_bytes=out_cap,
-        env=BASE_ENV,
-    )
-    decoded = obs.stdout.decode("utf-8", "replace")
-    features = (
-        _parse_rizin_aflj(decoded)
-        if chosen_tool == "rizin"
-        else _parse_objdump_disassembly(decoded, resolved)
-    )
+
+    obj_features: dict[str, Any] | None = None
+    rz_features: dict[str, Any] | None = None
+    execs = 0
+    exit_code: int | None = None
+    timed_out = False
+    output_limit = False
+
+    if objdump_exe is not None and not prefer_rizin:
+        obs_obj = run_observed(
+            [objdump_exe, "-d", "--no-show-raw-insn", str(resolved)],
+            b"",
+            timeout_s=timeout_s,
+            mem_mb=mem_mb,
+            out_cap_bytes=out_cap,
+            env=BASE_ENV,
+        )
+        execs += 1
+        exit_code = obs_obj.exit_code
+        timed_out = obs_obj.timed_out
+        output_limit = obs_obj.output_limit
+        obj_features = _parse_objdump_disassembly(
+            obs_obj.stdout.decode("utf-8", "replace"), resolved
+        )
+
+    if rizin_exe is not None:
+        obs_rz = run_observed(
+            [rizin_exe, "-2", "-q", "-c", "aaa; aflj", str(resolved)],
+            b"",
+            timeout_s=min(DEEP_RE_TIMEOUT_S, max(timeout_s, DEEP_RE_TIMEOUT_S)),
+            mem_mb=mem_mb,
+            out_cap_bytes=out_cap,
+            env=BASE_ENV,
+        )
+        execs += 1
+        if exit_code is None:
+            exit_code = obs_rz.exit_code
+        timed_out = timed_out or obs_rz.timed_out
+        output_limit = output_limit or obs_rz.output_limit
+        rz_features = _parse_rizin_aflj(
+            obs_rz.stdout.decode("utf-8", "replace"), resolved
+        )
+
+    if obj_features is not None and rz_features is not None:
+        chosen_tool = "objdump+rizin"
+        merged = {
+            "function_count": max(
+                obj_features["function_count"], rz_features["function_count"]
+            ),
+            "instruction_count": max(
+                obj_features["instruction_count"], rz_features["instruction_count"]
+            ),
+            "branch_count": obj_features["branch_count"] or rz_features["branch_count"],
+            "call_count": obj_features["call_count"] or rz_features["call_count"],
+            "compare_count": obj_features["compare_count"],
+            "immediate_constants": obj_features["immediate_constants"],
+            "functions": rz_features["functions"] or obj_features["functions"],
+            "snippet": obj_features["snippet"] or rz_features["snippet"],
+        }
+    elif rz_features is not None:
+        chosen_tool = "rizin"
+        merged = rz_features
+    else:
+        chosen_tool = "objdump"
+        assert obj_features is not None
+        merged = obj_features
+
     return {
         "evidence_id": evidence_id,
         "available": True,
         "tool": chosen_tool,
-        "exit_code": obs.exit_code,
-        "timed_out": obs.timed_out,
-        "output_limit": obs.output_limit,
-        "execs": 1,
-        **features,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "output_limit": output_limit,
+        "execs": execs,
+        **merged,
     }
+
+
+def _scrub_re_text(text: str, extra_paths: Sequence[str | Path] = ()) -> str:
+    cleaned = text
+    for p in extra_paths:
+        sp = str(p)
+        if sp:
+            cleaned = cleaned.replace(sp, "<path>")
+        try:
+            name = Path(sp).name
+            if name and len(name) >= 3:
+                cleaned = cleaned.replace(name, "<bin>")
+        except OSError:
+            pass
+    cleaned = cleaned.replace(str(REPO_ROOT), "<repo>")
+    safe_lines = [
+        ln.strip()
+        for ln in cleaned.splitlines()
+        if ln.strip() and not _is_sensitive_string(ln.replace("<path>", "").replace("<bin>", "").replace("<repo>", ""))
+    ]
+    return "\n".join(safe_lines)[:DEEP_RE_MAX_TEXT_CHARS]
+
+
+def _extract_pseudoc_hints(text: str, extra_paths: Sequence[str | Path] = ()) -> list[str]:
+    scrubbed = _scrub_re_text(text, extra_paths=extra_paths)
+    hints: list[str] = []
+    for ln in scrubbed.splitlines():
+        if len(hints) >= DEEP_RE_MAX_HINTS:
+            break
+        hints.append(ln[:DISASM_MAX_LINE_CHARS])
+    return hints
+
+
+def run_deep_re_preanalysis(
+    binary: str | Path,
+    *,
+    cache_dir: str | Path,
+    evidence_id: str,
+    allowed_roots: Sequence[str | Path] | None = None,
+    limits: ProcessLimits | None = None,
+    rizin_bin: str | None = None,
+    ghidra_bin: str | None = None,
+) -> dict[str, Any]:
+    """Run Round-0 deep RE pre-analysis at most once per binary SHA-256.
+
+    Executes ``rizin`` (and optionally ``ghidra`` ``analyzeHeadless`` when
+    available) strictly through ``run_observed`` with ``BASE_ENV`` and caches
+    sanitized CFG / function / pseudo-C structural hints under ``cache_dir``.
+    Degrades cleanly when external tools are unavailable.
+    """
+    resolved = resolve_tool_binary(binary, allowed_roots)
+    meta = inspect_binary(resolved)
+    sha256 = str(meta.get("sha256") or "")
+    cache_root = Path(cache_dir)
+    cache_file = cache_root / f"deep_re_{sha256[:16]}.json" if sha256 else None
+
+    if cache_file is not None and cache_file.is_file():
+        try:
+            cached_payload = json.loads(cache_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cached_payload = None
+        if (
+            isinstance(cached_payload, dict)
+            and cached_payload.get("binary_sha256") == sha256
+        ):
+            return {
+                **cached_payload,
+                "evidence_id": evidence_id,
+                "cached": True,
+                "execs": 0,
+                "external_execs": 0,
+            }
+
+    tool_paths = _resolve_re_tool_paths()
+    rz_exe = rizin_bin if rizin_bin is not None else tool_paths["rizin"][0]
+    gh_exe = ghidra_bin if ghidra_bin is not None else tool_paths["ghidra"][0]
+    mem_mb = min(EXTERNAL_MEM_MB, limits.mem_mb) if limits is not None else EXTERNAL_MEM_MB
+    out_cap = (
+        min(DISASM_OUT_CAP, limits.out_cap_bytes)
+        if limits is not None
+        else DISASM_OUT_CAP
+    )
+
+    tools_used: list[str] = []
+    total_execs = 0
+    functions: list[dict[str, Any]] = []
+    immediate_constants: list[str] = []
+    pseudoc_hints: list[str] = []
+    cfg_summary: dict[str, int] = {
+        "function_count": 0,
+        "instruction_count": 0,
+        "branch_count": 0,
+        "call_count": 0,
+        "compare_count": 0,
+    }
+
+    if rz_exe:
+        obs_rz = run_observed(
+            [str(rz_exe), "-2", "-q", "-c", "aaa; aflj", str(resolved)],
+            b"",
+            timeout_s=DEEP_RE_TIMEOUT_S,
+            mem_mb=mem_mb,
+            out_cap_bytes=out_cap,
+            env=BASE_ENV,
+        )
+        total_execs += 1
+        tools_used.append("rizin")
+        rz_parsed = _parse_rizin_aflj(
+            obs_rz.stdout.decode("utf-8", "replace"), resolved
+        )
+        functions = list(rz_parsed.get("functions") or [])
+        cfg_summary["function_count"] = int(rz_parsed.get("function_count") or 0)
+        cfg_summary["instruction_count"] = int(rz_parsed.get("instruction_count") or 0)
+        cfg_summary["branch_count"] = int(rz_parsed.get("branch_count") or 0)
+        cfg_summary["call_count"] = int(rz_parsed.get("call_count") or 0)
+        pseudoc_hints.extend(list(rz_parsed.get("snippet") or [])[:8])
+
+    if gh_exe:
+        proj_dir = cache_root / f"ghidra_proj_{sha256[:12]}"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        obs_gh = run_observed(
+            [
+                str(gh_exe),
+                str(proj_dir),
+                f"rx_{sha256[:12]}",
+                "-import",
+                str(resolved),
+                "-deleteProject",
+            ],
+            b"",
+            timeout_s=DEEP_RE_GHIDRA_TIMEOUT_S,
+            mem_mb=max(mem_mb, 512),
+            out_cap_bytes=out_cap,
+            env=BASE_ENV,
+        )
+        shutil.rmtree(proj_dir, ignore_errors=True)
+        total_execs += 1
+        tools_used.append("ghidra")
+        gh_text = obs_gh.stdout.decode("utf-8", "replace")
+        for hint in _extract_pseudoc_hints(gh_text, extra_paths=(resolved, proj_dir, cache_root)):
+            if hint not in pseudoc_hints and len(pseudoc_hints) < DEEP_RE_MAX_HINTS:
+                pseudoc_hints.append(hint)
+
+    # Fallback to bounded objdump if neither rizin nor ghidra ran
+    if not tools_used and tool_paths["objdump"][0] is not None:
+        dis = inspect_disassembly(
+            resolved,
+            evidence_id=f"{evidence_id}:objdump",
+            allowed_roots=allowed_roots,
+            limits=limits,
+            prefer_rizin=False,
+        )
+        if dis.get("available"):
+            tools_used.append(str(dis.get("tool") or "objdump"))
+            total_execs += int(dis.get("execs") or 0)
+            functions = list(dis.get("functions") or [])
+            immediate_constants = list(dis.get("immediate_constants") or [])
+            cfg_summary = {
+                "function_count": int(dis.get("function_count") or 0),
+                "instruction_count": int(dis.get("instruction_count") or 0),
+                "branch_count": int(dis.get("branch_count") or 0),
+                "call_count": int(dis.get("call_count") or 0),
+                "compare_count": int(dis.get("compare_count") or 0),
+            }
+            pseudoc_hints = list(dis.get("snippet") or [])[:8]
+
+    payload: dict[str, Any] = {
+        "version": TOOL_AGENTS_VERSION,
+        "evidence_id": evidence_id,
+        "binary_sha256": sha256,
+        "format": meta.get("format"),
+        "arch": meta.get("arch"),
+        "cached": False,
+        "tools_used": tools_used,
+        "available": bool(tools_used),
+        "execs": total_execs,
+        "external_execs": total_execs,
+        "cfg_summary": cfg_summary,
+        "functions": functions[:DEEP_RE_MAX_FUNCTIONS],
+        "immediate_constants": immediate_constants[:DISASM_MAX_CONSTANTS],
+        "pseudoc_hints": pseudoc_hints[:DEEP_RE_MAX_HINTS],
+    }
+
+    if cache_file is not None:
+        cache_root.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(
+            json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8"
+        )
+    return payload
 
 
 def inspect_static(

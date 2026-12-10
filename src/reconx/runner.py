@@ -117,6 +117,8 @@ def run_experiment(
     ctap_enabled: bool = True,
     fuzz_probes_enabled: bool = False,
     agent_mode: str = "deterministic",
+    deep_re: bool = False,
+    deep_re_cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute the full experiment matrix under fixed budgets."""
     runs_root = Path(runs_root or RUNS_ROOT) / cfg.experiment_id
@@ -164,6 +166,8 @@ def run_experiment(
                         ctap_enabled=ctap_enabled,
                         fuzz_probes_enabled=fuzz_probes_enabled,
                         agent_mode=agent_mode,
+                        deep_re=deep_re,
+                        deep_re_cache_dir=deep_re_cache_dir,
                     )
                     if progress:
                         print(f"[run] {run_id} ...", flush=True)

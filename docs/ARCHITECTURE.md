@@ -1348,6 +1348,32 @@ no env. `target_binaries`. `preregistration`: SHA-256 +
   and `--agent-mode llm` carry `EXPERIMENTAL (real LLM backend)` with sample-size
   caveats when `targets < 3` or `reps < 3`).
 
+### 3.19 Resumable 5-Condition Benchmark & Suite Verification — `src/reconx/benchmark.py`, `src/reconx/verify.py`
+
+- `run_full_benchmark` / `python -m reconx benchmark`: evaluates all 5
+  conditions (`arm_a`, `arm_b`, `arm_c`, `arm_d_without_ctap`,
+  `arm_d_with_ctap`) under identical seeds, byte-disjoint splits, and matched
+  budgets, supporting `--backend {mock,gemini,pi}`, `--agent-mode`, `--deep-re`
+  (Round-0 SHA-256-cached `run_deep_re_preanalysis`), and `--resume` (skipping
+  already-verified cells). Writes `benchmark_report.json` and
+  `benchmark_report.md` with per-target/overall `mean`/`min`/`max`/`std` and
+  paired deltas (`arm_d_with_ctap - arm_d_without_ctap`, `arm_d_with_ctap - arm_c`).
+- `verify_benchmark_suite(benchmark_dir)`: validates every condition passes
+  `verify_artifacts()` with 0 errors, matched budgets and splits, 0
+  cross-agent adoptions when `ctap_enabled=False`, 0 `TERMINATE` in pool, and
+  0 `planner` LLM calls in Arm D.
+
+- `run_ctap_ablation` / `python -m reconx ablate-ctap`: executes paired
+  `without_ctap` (`ctap_enabled=False`) and `with_ctap` (`ctap_enabled=True`)
+  Arm D experiments under identical 5-agent budgets, targets, seeds, `agent_mode`,
+  and shared byte-disjoint splits, running full `eval`, `report`, and
+  `verify_artifacts` on both conditions and emitting `ablation_report.json` +
+  `ablation_report.md` with strict separation between `engineering_correctness`
+  and `empirical_observations` (`NON-EXPERIMENTAL` mock runs validate
+  engineering invariants only; real LLM runs with `--backend gemini` or `pi`
+  and `--agent-mode llm` carry `EXPERIMENTAL (real LLM backend)` with sample-size
+  caveats when `targets < 3` or `reps < 3`).
+
 ---
 
 ## 4. Run artifacts

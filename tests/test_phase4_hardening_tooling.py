@@ -874,8 +874,8 @@ def test_discover_re_tools_and_bounded_disassembly_with_fallback(
     if shutil.which("objdump") is not None:
         disasm = inspect_disassembly(bin_path, evidence_id="cksum_armD_rep0#disasm001")
         assert disasm["available"] is True
-        assert disasm["tool"] == "objdump"
-        assert disasm["execs"] == 1
+        assert disasm["tool"] in ("objdump", "objdump+rizin")
+        assert disasm["execs"] >= 1
         assert disasm["function_count"] >= 1
         assert len(disasm["snippet"]) <= 16
         assert len(disasm["immediate_constants"]) <= 24
@@ -891,7 +891,7 @@ def test_discover_re_tools_and_bounded_disassembly_with_fallback(
         )
         assert static_ext["disassembly"] is not None
         assert static_ext["disassembly"]["available"] is True
-        assert static_ext["external_execs"] == 2
+        assert static_ext["external_execs"] >= 2
 
     # 4. Graceful fallback when no external RE binaries exist on PATH
     monkeypatch.setattr(shutil, "which", lambda _name: None)

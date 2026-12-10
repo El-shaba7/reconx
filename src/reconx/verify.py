@@ -1141,3 +1141,219 @@ def render_verification(result: dict[str, Any]) -> str:
     if result["ok"]:
         lines.append("  " + result["note"])
     return "\n".join(lines)
+
+
+def verify_benchmark_suite(
+    benchmark_dir: str | Path,
+    *,
+    expected_cfg: ExperimentConfig | None = None,
+) -> dict[str, Any]:
+    """Verify every condition directory inside a 5-condition benchmark output root."""
+    root = Path(benchmark_dir)
+    if not root.is_dir():
+        return {
+            "ok": False,
+            "benchmark_root": str(root),
+            "errors": [f"benchmark directory does not exist: {root}"],
+            "all_conditions_verify_ok": False,
+            "budgets_and_splits_matched": False,
+            "zero_cross_agent_when_disabled": False,
+            "no_terminate_in_pool": False,
+            "no_planner_llm_calls": False,
+            "conditions": {},
+        }
+
+    expected_conds: tuple[tuple[str, str, bool], ...] = (
+        ("arm_a", "A", True),
+        ("arm_b", "B", True),
+        ("arm_c", "C", True),
+        ("arm_d_without_ctap", "D", False),
+        ("arm_d_with_ctap", "D", True),
+    )
+    errors: list[str] = []
+    cond_results: dict[str, dict[str, Any]] = {}
+    ref_budgets: dict[str, Any] | None = None
+    ref_splits: dict[str, str] | None = None
+    budgets_and_splits_matched = True
+    zero_cross_when_disabled = True
+    no_terminate_in_pool = True
+    no_planner_llm_calls = True
+
+    for cond_name, arm_code, ctap_expected in expected_conds:
+        cond_dir = root / cond_name
+        if not cond_dir.is_dir():
+            errors.append(f"MISSING CONDITION DIR: {cond_dir}")
+            budgets_and_splits_matched = False
+            continue
+        exp_cfg_raw = _load(cond_dir / "experiment_config.json")
+        if not isinstance(exp_cfg_raw, dict):
+            errors.append(f"MISSING/INVALID experiment_config.json in {cond_dir}")
+            budgets_and_splits_matched = False
+            continue
+
+        # Reconstruct ExperimentConfig from saved experiment_config.json (or expected_cfg)
+        if expected_cfg is not None:
+            import copy
+
+            cfg_cond = copy.deepcopy(expected_cfg)
+            cfg_cond.experiment_id = cond_name
+            cfg_cond.arms = [arm_code]
+        else:
+            from .config import BackendConfig, Budgets, ProcessLimits
+
+            raw_b = exp_cfg_raw.get("backend") or {}
+            cfg_cond = ExperimentConfig(
+                experiment_id=str(exp_cfg_raw.get("experiment_id") or cond_name),
+                targets=list(exp_cfg_raw.get("targets") or []),
+                n_initial=int(exp_cfg_raw.get("n_initial") or 20),
+                n_refinement=int(exp_cfg_raw.get("n_refinement") or 100),
+                n_heldout=int(exp_cfg_raw.get("n_heldout") or 200),
+                repetitions=int(exp_cfg_raw.get("repetitions") or 1),
+                arms=[arm_code],
+                generator_seed=int(exp_cfg_raw.get("generator_seed") or 20261015),
+                model_seed=int(exp_cfg_raw.get("model_seed") or 777),
+                budgets=Budgets(**(exp_cfg_raw.get("budgets") or {})),
+                process=ProcessLimits(**(exp_cfg_raw.get("process") or {})),
+                backend=BackendConfig(
+                    **{
+                        k: v
+                        for k, v in raw_b.items()
+                        if k
+                        in {
+                            "kind",
+                            "base_url",
+                            "model",
+                            "temperature",
+                            "seed",
+                            "max_tokens",
+                            "timeout_s",
+                            "max_http_attempts",
+                            "extra_body",
+                        }
+                    }
+                ),
+            )
+
+        vres = verify_artifacts(cfg_cond, cond_dir)
+        cond_results[cond_name] = {
+            "ok": bool(vres["ok"]),
+            "errors": list(vres["errors"]),
+            "n_expected": vres["n_expected"],
+            "n_evaluated": vres["n_evaluated"],
+        }
+        if not vres["ok"]:
+            for err in vres["errors"]:
+                errors.append(f"[{cond_name}] {err}")
+
+        # Verify identical budgets & split manifests across all 5 conditions
+        cond_budget_sig = {
+            "budgets": exp_cfg_raw.get("budgets"),
+            "targets": exp_cfg_raw.get("targets"),
+            "repetitions": exp_cfg_raw.get("repetitions"),
+            "n_initial": exp_cfg_raw.get("n_initial"),
+            "n_refinement": exp_cfg_raw.get("n_refinement"),
+            "n_heldout": exp_cfg_raw.get("n_heldout"),
+            "generator_seed": exp_cfg_raw.get("generator_seed"),
+            "model_seed": exp_cfg_raw.get("model_seed"),
+        }
+        if ref_budgets is None:
+            ref_budgets = cond_budget_sig
+        elif cond_budget_sig != ref_budgets:
+            budgets_and_splits_matched = False
+            errors.append(f"BUDGET/CONFIG MISMATCH in {cond_name}")
+
+        split_hashes: dict[str, str] = {}
+        splits_dir = cond_dir / "splits"
+        for tid in cfg_cond.targets:
+            for split_name in ("initial", "refinement", "heldout"):
+                sp = splits_dir / f"{tid}.{split_name}.hex"
+                if not sp.is_file():
+                    budgets_and_splits_matched = False
+                    errors.append(f"MISSING SPLIT FILE in {cond_name}: {sp.name}")
+                else:
+                    import hashlib
+
+                    split_hashes[f"{tid}.{split_name}"] = hashlib.sha256(
+                        sp.read_bytes()
+                    ).hexdigest()
+        if ref_splits is None:
+            ref_splits = split_hashes
+        elif split_hashes != ref_splits:
+            budgets_and_splits_matched = False
+            errors.append(f"SPLIT HASH MISMATCH across conditions in {cond_name}")
+
+        # Arm D ledger checks (ctap_enabled=False isolation, 0 TERMINATE, 0 planner LLM calls)
+        if arm_code == "D":
+            ledger_path = cond_dir / "ledger.sqlite"
+            if not ledger_path.is_file():
+                errors.append(f"MISSING ledger.sqlite in {cond_name}")
+                no_terminate_in_pool = False
+                no_planner_llm_calls = False
+            else:
+                conn = sqlite3.connect(str(ledger_path))
+                try:
+                    p_calls = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM model_calls WHERE role='planner'"
+                        ).fetchone()[0]
+                    )
+                    if p_calls > 0:
+                        no_planner_llm_calls = False
+                        errors.append(
+                            f"{REPRO_ERROR}: {cond_name} recorded {p_calls} planner LLM call(s)"
+                        )
+                    term_cnt = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM action_instances WHERE action_type='TERMINATE'"
+                        ).fetchone()[0]
+                    )
+                    if term_cnt > 0:
+                        no_terminate_in_pool = False
+                        errors.append(
+                            f"{REPRO_ERROR}: {cond_name} published {term_cnt} TERMINATE instance(s)"
+                        )
+                    if not ctap_expected:
+                        cross_p = int(
+                            conn.execute(
+                                "SELECT COUNT(*) FROM agent_action_proposals "
+                                "WHERE source='cross_agent' OR creator_agent_id != agent_id"
+                            ).fetchone()[0]
+                        )
+                        cross_r = int(
+                            conn.execute(
+                                "SELECT COUNT(*) FROM action_reuse "
+                                "WHERE creator_agent_id != adopter_agent_id"
+                            ).fetchone()[0]
+                        )
+                        if cross_p > 0 or cross_r > 0:
+                            zero_cross_when_disabled = False
+                            errors.append(
+                                f"{REPRO_ERROR}: {cond_name} recorded cross-agent activity "
+                                f"(proposals={cross_p}, reuses={cross_r}) with ctap_enabled=False"
+                            )
+                finally:
+                    conn.close()
+
+    all_conds_ok = (
+        len(cond_results) == len(expected_conds)
+        and all(v["ok"] for v in cond_results.values())
+    )
+    ok = bool(
+        not errors
+        and all_conds_ok
+        and budgets_and_splits_matched
+        and zero_cross_when_disabled
+        and no_terminate_in_pool
+        and no_planner_llm_calls
+    )
+    return {
+        "ok": ok,
+        "benchmark_root": str(root),
+        "errors": errors,
+        "all_conditions_verify_ok": all_conds_ok,
+        "budgets_and_splits_matched": budgets_and_splits_matched,
+        "zero_cross_agent_when_disabled": zero_cross_when_disabled,
+        "no_terminate_in_pool": no_terminate_in_pool,
+        "no_planner_llm_calls": no_planner_llm_calls,
+        "conditions": cond_results,
+    }
