@@ -36,7 +36,18 @@ def test_inspect_disassembly_and_deep_re_preanalysis_caching_and_sanitization(
     # Mock tool path discovery and run_observed so rizin & ghidra are simulated
     # deterministically across Windows/Linux CI without requiring host binaries.
     import reconx.tool_agents as ta
+    from reconx import deep_re_cache
 
+    monkeypatch.setattr(
+        deep_re_cache,
+        "detect_rizin_version",
+        lambda exe: "0.7.0" if exe else deep_re_cache.TOOL_UNAVAILABLE,
+    )
+    monkeypatch.setattr(
+        deep_re_cache,
+        "detect_ghidra_version",
+        lambda exe: "11.2" if exe else deep_re_cache.TOOL_UNAVAILABLE,
+    )
     monkeypatch.setattr(
         ta,
         "_resolve_re_tool_paths",
@@ -77,10 +88,30 @@ def test_inspect_disassembly_and_deep_re_preanalysis_caching_and_sanitization(
             )
             return Observation(stdout=aflj.encode("utf-8"), stderr=b"", exit_code=0)
         if "analyzeHeadless" in exe:
+            out_idx = argv.index("-postScript") + 2
+            out_path = Path(argv[out_idx])
+            out_path.write_text(
+                json.dumps(
+                    {
+                        "provenance": "ghidra_decomp_interface",
+                        "program_name": "pktdec",
+                        "functions_decompiled": [
+                            {
+                                "name": "decode_header",
+                                "entry": "00401000",
+                                "signature": "int decode_header(void)",
+                                "c_code": "int decode_header(void) { return 0; }",
+                            }
+                        ],
+                        "total_functions_seen": 1,
+                        "truncated": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
             gh_out = (
                 f"INFO Analyzing {bin_path} inside {REPO_ROOT}\n"
-                "DECOMPILE_HINT: uint8_t tag = header[0];\n"
-                "DECOMPILE_HINT: if (len > 64) return 2;\n"
+                "DECOMPILE_HINT: stdout must be ignored as pseudocode\n"
             )
             return Observation(stdout=gh_out.encode("utf-8"), stderr=b"", exit_code=0)
         # objdump
@@ -122,7 +153,13 @@ def test_inspect_disassembly_and_deep_re_preanalysis_caching_and_sanitization(
     serialized = json.dumps(first)
     assert str(bin_path) not in serialized
     assert str(REPO_ROOT) not in serialized
-    assert any("DECOMPILE_HINT" in h for h in first["pseudoc_hints"])
+    assert first["ok"] is True
+    assert first["cache_ok"] is True
+    assert first["pseudocode_extracted"] is True
+    assert first["provenance"] == "ghidra_decomp_interface"
+    assert first["ghidra_analysis_metadata"]["status"] == "ok"
+    assert any("decode_header" in h for h in first["pseudoc_hints"])
+    assert not any("DECOMPILE_HINT" in h for h in first["pseudoc_hints"])
 
     second = run_deep_re_preanalysis(
         bin_path,

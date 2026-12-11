@@ -1277,12 +1277,12 @@ no env. `target_binaries`. `preregistration`: SHA-256 +
     strings filtered by `_is_sensitive_string` (redacting target names,
     filesystem/repo paths, and secret tokens while preserving benign `/`
     protocol strings such as `HTTP/1.1` or `a/b`), plus path-free
-    `discover_re_tools()` (`objdump`, `rizin`, `ghidra` — checks Ghidra
-    availability only without integrating full Ghidra decompilation into the
-    execution loop) and optional `inspect_disassembly()` (`objdump -d
-    --no-show-raw-insn` or `rizin`, executed strictly via `observe.run_observed`
-    for bounded static instruction statistics, not symbolic execution or formal
-    equivalence).
+    `discover_re_tools()` (`objdump`, `rizin`, `ghidra` — path-free
+    availability checks; bounded `DecompInterface` decompilation is wired only
+    by opt-in Phase 6 `--deep-re`, not by `inspect_disassembly()` itself) and
+    optional `inspect_disassembly()` (`objdump -d --no-show-raw-insn` or
+    `rizin`, executed strictly via `observe.run_observed` for bounded static
+    instruction statistics, not symbolic execution or formal equivalence).
   - `select_probe_inputs`, `generate_fuzz_probes`, `run_probes`: deterministic
     targeted probe selection plus a deterministic seeded black-box mutation
     generator (`generate_fuzz_probes`, not coverage-guided fuzzing), executed
@@ -1353,15 +1353,60 @@ no env. `target_binaries`. `preregistration`: SHA-256 +
 - `run_full_benchmark` / `python -m reconx benchmark`: evaluates all 5
   conditions (`arm_a`, `arm_b`, `arm_c`, `arm_d_without_ctap`,
   `arm_d_with_ctap`) under identical seeds, byte-disjoint splits, and matched
-  budgets, supporting `--backend {mock,gemini,pi}`, `--agent-mode`, `--deep-re`
-  (Round-0 SHA-256-cached `run_deep_re_preanalysis`), and `--resume` (skipping
-  already-verified cells). Writes `benchmark_report.json` and
-  `benchmark_report.md` with per-target/overall `mean`/`min`/`max`/`std` and
-  paired deltas (`arm_d_with_ctap - arm_d_without_ctap`, `arm_d_with_ctap - arm_c`).
+  budgets, supporting `--backend {mock,gemini,pi}`, `--agent-mode`, `--deep-re`,
+  and `--resume`. Writes `benchmark_report.json` and `benchmark_report.md`
+  with per-target/overall `mean`/`min`/`max`/`std`, paired deltas
+  (`arm_d_with_ctap - arm_d_without_ctap`, `arm_d_with_ctap - arm_c`), and
+  configuration fingerprint `config_fingerprint` + `config_components`.
+- **Resume fingerprint (`recon-benchmark-config-v1`, SHA-256).** Canonical
+  components include secret-free backend/kind + resolved model, complete
+  process/budgets + `AgentBudgetPolicy`, `agent_mode`, `deep_re`,
+  analysis-tool identity/settings, targets, repetitions, actual split hashes,
+  `generator_seed`, `model_seed`, derived rep seed schedule, and conditions.
+  `benchmark_manifest.json` stores `schema_version`, `config_fingerprint`, and
+  `config_components`. Per-condition `experiment_config.json`, per-cell
+  `cell_meta.json`, report, and rendered Markdown carry consistent metadata.
+  `cell_meta.json` records `config_fingerprint`, `config_components`,
+  `condition`, `target`, `rep`, and `run_id`.
+- **Fail-closed `--resume`.** Existing artifacts require matching manifest,
+  report, per-condition, per-cell, split, backend, budget, seed, target/rep,
+  mode, and deep-RE identities. Changed, missing, malformed, legacy, or
+  inconsistent fingerprints raise `BenchmarkResumeMismatchError`; nothing is
+  silently skipped, purged, or combined across configs. CLI mismatch prints to
+  stderr and returns `2`. Only a matching valid completed cell is skipped.
+- **Deep RE (`deep-re-cache-v2`).** Opt-in Round-0 `run_deep_re_preanalysis`
+  uses `ghidra_scripts/ExportDecompiledFunctions.java`, a bounded `GhidraScript`
+  post-script invoking `DecompInterface`. Ghidra `analyzeHeadless` receives
+  output JSON, max functions, max output bytes, per-function timeout,
+  `-scriptPath`, and `-deleteProject`; project scratch is removed; the
+  `DecompInterface` is disposed in `finally`. Valid output has provenance
+  `ghidra_decomp_interface`, a non-empty `functions_decompiled` list, and
+  non-empty `c_code`. `decompiled_functions`, `pseudocode_hints`,
+  `pseudocode_extracted`, `provenance`, and `pseudocode_provenance` are used
+  only for genuine validated decompilation; `ghidra_analysis_metadata` contains
+  execution/version/function counts/truncation/diagnostic metadata;
+  `disasm_snippet_hints` holds Rizin/objdump snippets, not pseudocode.
+- **Failure/cache semantics.** Nonzero exit, `OSError`, `subprocess.TimeoutExpired`,
+  observed timeout, output-limit, missing output, malformed JSON, wrong/empty
+  provenance, invalid/empty `c_code`, `script_missing`, partial, and truncated
+  analyses are not `ok`/`cache_ok` and are not cached as success. Only fully
+  successful untruncated analyses are cached. Cache files are
+  `re_cache/deep_re_<binary-sha256-prefix>_<identity-sha256-prefix>.json`.
+  Cache hits require `cache_ok is True`, exact `cache_identity`, matching
+  `cache_sha256`, and matching `cache_schema_version`. Identity factors are
+  `binary_sha256`, `rizin_version`, `ghidra_version`, `selected_tools`,
+  `analysis_settings`, and `cache_schema_version`. Settings include `deep_re`,
+  `timeout_sec`, `ghidra_timeout_sec`, `max_functions`, `max_output_bytes`,
+  `mem_mb`, and `post_script_sha256`; any material change invalidates cache.
+  Versions are sanitized; `unavailable` is not `not_applicable`.
 - `verify_benchmark_suite(benchmark_dir)`: validates every condition passes
   `verify_artifacts()` with 0 errors, matched budgets and splits, 0
-  cross-agent adoptions when `ctap_enabled=False`, 0 `TERMINATE` in pool, and
-  0 `planner` LLM calls in Arm D.
+  cross-agent adoptions when `ctap_enabled=False`, 0 `TERMINATE` in pool, 0
+  `planner` LLM calls in Arm D, `config_fingerprint_ok`, and consistent
+  fingerprints across manifest/report/condition/cell metadata.
+- **Phase 6 exploratory observations (unchanged, not remediation evidence):**
+  `D+CTAP vs. D-noCTAP -5.5 pp`; `binint +4 pp`; `pktdec -0.5 pp`;
+  `cksum -20 pp`. Label: exploratory.
 
 - `run_ctap_ablation` / `python -m reconx ablate-ctap`: executes paired
   `without_ctap` (`ctap_enabled=False`) and `with_ctap` (`ctap_enabled=True`)

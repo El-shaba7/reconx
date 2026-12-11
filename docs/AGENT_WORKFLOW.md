@@ -164,10 +164,11 @@ multi-agent arm outside the frozen confirmatory A/B/C pilot (`config/pilot.json`
    - `INSPECT_STATIC` invokes `inspect_static` (4 MiB `max_read_bytes` cap,
      ELF/PE sections/entropy, refined `_is_sensitive_string` redacting
      paths/secrets while preserving benign `/` tokens, `discover_re_tools`
-     checking local tool/Ghidra availability without integrating full Ghidra
-     decompilation into the execution loop, and optional `inspect_disassembly`
-     via `run_observed` for bounded static instruction statistics rather than
-     symbolic execution or formal equivalence).
+     checking local tool/Ghidra availability; bounded `DecompInterface`
+     decompilation is wired only by opt-in Phase 6 `--deep-re`, not by
+     `inspect_disassembly` itself, which uses `run_observed` for bounded
+     static instruction statistics rather than symbolic execution or formal
+     equivalence).
    - `PROBE_DYNAMIC` invokes `select_probe_inputs` (with optional deterministic
      seeded mutation generator `generate_fuzz_probes` when
      `fuzz_probes_enabled=True`, not coverage-guided fuzzing) and `run_probes`

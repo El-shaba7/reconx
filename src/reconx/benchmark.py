@@ -19,22 +19,26 @@ runs as ``NON-EXPERIMENTAL`` vs real LLM runs as ``EXPERIMENTAL``.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import shutil
 import statistics
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from .agent_runtime import (
     AGENT_MODE_DETERMINISTIC,
     AGENT_MODE_LLM,
+    AgentBudgetPolicy,
     normalize_agent_mode,
 )
 from .arms import RESULT_BROKEN, RESULT_OK, RunContext, run_arm
 from .backend import BackendBase
 from .config import ExperimentConfig
+from .deep_re_cache import deep_re_environment_identity
 from .evaluate import (
     evaluate_run,
     load_heldout_oracle_cache,
@@ -54,6 +58,9 @@ from .targets import DEFAULT_BIN_DIR, build_targets, load_oracle
 from .verify import verify_artifacts, verify_benchmark_suite
 
 BENCHMARK_SCHEMA_VERSION = "recon-benchmark-v1"
+BENCHMARK_CONFIG_SCHEMA_VERSION = "recon-benchmark-config-v1"
+BENCHMARK_MANIFEST_SCHEMA_VERSION = "recon-benchmark-manifest-v1"
+BENCHMARK_CELL_META_SCHEMA_VERSION = "recon-benchmark-cell-meta-v1"
 
 BENCHMARK_CONDITIONS: tuple[tuple[str, str, bool], ...] = (
     ("arm_a", "A", True),
@@ -64,6 +71,10 @@ BENCHMARK_CONDITIONS: tuple[tuple[str, str, bool], ...] = (
 )
 
 
+class BenchmarkResumeMismatchError(ValueError):
+    """Raised when --resume would combine artifacts from different configs."""
+
+
 def _clone_condition_config(
     base: ExperimentConfig, cond_name: str, arm_code: str
 ) -> ExperimentConfig:
@@ -71,6 +82,383 @@ def _clone_condition_config(
     cloned.experiment_id = cond_name
     cloned.arms = [arm_code]
     return cloned
+
+
+def _short_repr(value: Any, limit: int = 240) -> str:
+    text = repr(value)
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def compute_split_hashes(splits_dir: str | Path, targets: list[str] | tuple[str, ...]) -> dict[str, dict[str, str]]:
+    """Hash actual split input bytes for every target and split."""
+    root = Path(splits_dir)
+    out: dict[str, dict[str, str]] = {}
+    for tid in targets:
+        out[tid] = {}
+        for split_name in ("initial", "refinement", "heldout"):
+            path = root / f"{tid}.{split_name}.hex"
+            if not path.is_file():
+                raise BenchmarkResumeMismatchError(f"missing split file for fingerprint: {path}")
+            out[tid][split_name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return out
+
+
+def _sanitize_backend_describe(data: Mapping[str, Any] | None) -> dict[str, Any]:
+    out = copy.deepcopy(dict(data or {}))
+    for key in ("api_key", "key_source", "warning"):
+        out.pop(key, None)
+    if "pi_bin" in out:
+        value = out.get("pi_bin")
+        out["pi_bin"] = "found" if value not in (None, "", "not found") else "not_found"
+    return out
+
+
+def _resolved_backend_parts(
+    cfg: ExperimentConfig, backend: Any | None
+) -> tuple[dict[str, Any], str]:
+    chosen = backend
+    if callable(chosen) and not hasattr(chosen, "describe"):
+        chosen = chosen(cfg)
+    if chosen is not None and hasattr(chosen, "describe"):
+        resolved = _sanitize_backend_describe(chosen.describe())
+    else:
+        resolved = _sanitize_backend_describe(cfg.backend.describe())
+    config_part = _sanitize_backend_describe(cfg.backend.describe())
+    model = str(
+        resolved.get("model")
+        or getattr(chosen, "model_id", "")
+        or getattr(chosen, "model", "")
+        or cfg.backend.model
+        or ""
+    )
+    return {"resolved": resolved, "config": config_part}, model
+
+
+def _default_analysis_tool_settings(cfg: ExperimentConfig, deep_re: bool) -> dict[str, Any]:
+    if not deep_re:
+        return deep_re_environment_identity(deep_re=False, limits=cfg.process)
+    try:
+        from .tool_agents import (
+            DEEP_RE_GHIDRA_TIMEOUT_S,
+            DEEP_RE_TIMEOUT_S,
+            DISASM_OUT_CAP,
+            EXTERNAL_MEM_MB,
+            GHIDRA_DECOMPILE_MAX_FUNCTIONS,
+            GHIDRA_DECOMPILE_MAX_OUTPUT_BYTES,
+            _resolve_re_tool_paths,
+        )
+
+        paths = _resolve_re_tool_paths()
+        rizin_exe = paths.get("rizin", (None, "missing"))[0]
+        ghidra_exe = paths.get("ghidra", (None, "missing"))[0]
+        selected: list[str] = []
+        if rizin_exe:
+            selected.append("rizin")
+        if ghidra_exe:
+            selected.append("ghidra")
+        script_path = Path(__file__).with_name("ghidra_scripts") / "ExportDecompiledFunctions.java"
+        post_script_sha = (
+            hashlib.sha256(script_path.read_bytes()).hexdigest()
+            if script_path.is_file()
+            else "unavailable"
+        )
+        out_cap = min(DISASM_OUT_CAP, cfg.process.out_cap_bytes)
+        gh_max_output_bytes = (
+            min(GHIDRA_DECOMPILE_MAX_OUTPUT_BYTES, out_cap)
+            if out_cap
+            else GHIDRA_DECOMPILE_MAX_OUTPUT_BYTES
+        )
+        mem_mb = min(EXTERNAL_MEM_MB, cfg.process.mem_mb)
+        effective_mem_mb = max(mem_mb, 512) if ghidra_exe else mem_mb
+        env = deep_re_environment_identity(
+            deep_re=True,
+            selected_tools=selected,
+            rizin_exe=rizin_exe,
+            ghidra_exe=ghidra_exe,
+            timeout_sec=DEEP_RE_TIMEOUT_S,
+            ghidra_timeout_sec=DEEP_RE_GHIDRA_TIMEOUT_S,
+            max_functions=GHIDRA_DECOMPILE_MAX_FUNCTIONS,
+            max_output_bytes=gh_max_output_bytes,
+            mem_mb=effective_mem_mb,
+            post_script_sha256=post_script_sha,
+        )
+        env = dict(env)
+        env["objdump_available"] = bool(paths.get("objdump", (None, "missing"))[0])
+        env["post_script"] = "src/reconx/ghidra_scripts/ExportDecompiledFunctions.java"
+        return env
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return deep_re_environment_identity(
+            deep_re=True,
+            limits=cfg.process,
+            selected_tools=[],
+        )
+
+
+def compute_benchmark_config_fingerprint(
+    cfg: ExperimentConfig,
+    backend: Any | None = None,
+    *,
+    agent_mode: str = AGENT_MODE_DETERMINISTIC,
+    deep_re: bool = False,
+    split_hashes: Mapping[str, Any] | None = None,
+    splits_dir: str | Path | None = None,
+    agent_budget_policy: AgentBudgetPolicy | None = None,
+    analysis_tool_settings: Mapping[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Compute the deterministic benchmark configuration fingerprint.
+
+    The returned components are persisted in manifest/report/cell metadata and
+    are the basis for fail-closed `--resume` validation.  No secret values are
+    included.
+    """
+    backend_component, model = _resolved_backend_parts(cfg, backend)
+    policy = agent_budget_policy or AgentBudgetPolicy()
+    if split_hashes is None:
+        if splits_dir is None:
+            raise ValueError("split_hashes or splits_dir is required for benchmark fingerprint")
+        resolved_split_hashes = compute_split_hashes(splits_dir, list(cfg.targets))
+    else:
+        resolved_split_hashes = copy.deepcopy(dict(split_hashes))
+    if analysis_tool_settings is None:
+        analysis_settings = _default_analysis_tool_settings(cfg, bool(deep_re))
+    else:
+        analysis_settings = copy.deepcopy(dict(analysis_tool_settings))
+    effective_agent_mode = normalize_agent_mode(agent_mode)
+    budgets_component = {
+        "budgets": asdict(cfg.budgets),
+        "process": asdict(cfg.process),
+        "max_tokens": backend_component.get("resolved", {}).get(
+            "max_tokens", cfg.backend.max_tokens
+        ),
+        "agent_budget_policy": policy.as_dict(),
+        "per_condition": [
+            {
+                "condition": cond_name,
+                "arm": arm_code,
+                "ctap_enabled": bool(ctap_enabled) if arm_code == "D" else None,
+                "agent_mode": effective_agent_mode if arm_code == "D" else AGENT_MODE_DETERMINISTIC,
+                "deep_re": bool(deep_re and arm_code == "D"),
+                "budgets": asdict(cfg.budgets),
+                "process": asdict(cfg.process),
+                "agent_budget_policy": policy.as_dict(),
+            }
+            for cond_name, arm_code, ctap_enabled in BENCHMARK_CONDITIONS
+        ],
+        "split_sizes": {
+            "n_initial": int(cfg.n_initial),
+            "n_refinement": int(cfg.n_refinement),
+            "n_heldout": int(cfg.n_heldout),
+        },
+    }
+    components: dict[str, Any] = {
+        "config_schema_version": BENCHMARK_CONFIG_SCHEMA_VERSION,
+        "backend": backend_component,
+        "model": model,
+        "agent_mode": effective_agent_mode,
+        "budgets": budgets_component,
+        "base_seed": int(cfg.model_seed),
+        "generator_seed": int(cfg.generator_seed),
+        "rep_seed_schedule": {
+            str(rep): int(cfg.model_seed) + rep * 1000 for rep in range(int(cfg.repetitions))
+        },
+        "seeds": {
+            "base_seed": int(cfg.model_seed),
+            "generator_seed": int(cfg.generator_seed),
+            "rep_seed_schedule": {
+                str(rep): int(cfg.model_seed) + rep * 1000
+                for rep in range(int(cfg.repetitions))
+            },
+        },
+        "targets": list(cfg.targets),
+        "reps": int(cfg.repetitions),
+        "conditions": [
+            {"condition": cond_name, "arm": arm_code, "ctap_enabled": bool(ctap_enabled)}
+            for cond_name, arm_code, ctap_enabled in BENCHMARK_CONDITIONS
+        ],
+        "split_hashes": resolved_split_hashes,
+        "deep_re": bool(deep_re),
+        "analysis_tool_settings": analysis_settings,
+    }
+    canonical = json.dumps(
+        components,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest(), components
+
+
+def _diff_component_values(path: str, stored: Any, current: Any, out: list[str]) -> None:
+    if isinstance(stored, dict) and isinstance(current, dict):
+        for key in sorted(set(stored) | set(current), key=lambda x: str(x)):
+            child = f"{path}.{key}" if path else str(key)
+            if key not in stored:
+                out.append(f"{child}: <missing> != {_short_repr(current.get(key))}")
+            elif key not in current:
+                out.append(f"{child}: {_short_repr(stored.get(key))} != <missing>")
+            else:
+                _diff_component_values(child, stored.get(key), current.get(key), out)
+        return
+    if isinstance(stored, list) and isinstance(current, list) and len(stored) == len(current):
+        for idx, (left, right) in enumerate(zip(stored, current, strict=False)):
+            _diff_component_values(f"{path}[{idx}]", left, right, out)
+        return
+    if stored != current:
+        out.append(f"{path}: {_short_repr(stored)} != {_short_repr(current)}")
+
+
+def _load_json_object(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _benchmark_completed_artifacts_exist(benchmark_root: Path) -> bool:
+    root = Path(benchmark_root)
+    if (root / "benchmark_manifest.json").is_file():
+        return True
+    if (root / "benchmark_report.json").is_file():
+        return True
+    patterns = (
+        "*/experiment_config.json",
+        "*/*/*/run_result.json",
+        "*/*/*/eval.json",
+        "*/*/*/cell_meta.json",
+        "*/*/arm*_rep*/run_result.json",
+        "*/*/arm*_rep*/eval.json",
+        "*/*/arm*_rep*/cell_meta.json",
+    )
+    return any(any(root.glob(pattern)) for pattern in patterns)
+
+
+def _scan_cell_meta(benchmark_root: Path) -> list[tuple[Path, dict[str, Any] | None]]:
+    root = Path(benchmark_root)
+    return [(path, _load_json_object(path)) for path in sorted(root.glob("*/*/arm*_rep*/cell_meta.json"))]
+
+
+def _validate_resume_configuration(
+    benchmark_root: Path,
+    current_fingerprint: str,
+    current_components: Mapping[str, Any],
+    *,
+    require_manifest: bool = False,
+) -> dict[str, Any]:
+    """Validate stored benchmark metadata before any resume skip/execute."""
+    root = Path(benchmark_root)
+    diffs: list[str] = []
+    checked: list[str] = []
+
+    def compare_components(label: str, stored: Mapping[str, Any] | None) -> None:
+        if not isinstance(stored, Mapping) or not stored:
+            diffs.append(f"{label}.config_components: <missing> != {_short_repr(dict(current_components))}")
+            return
+        _diff_component_values(label + ".config_components", dict(stored), dict(current_components), diffs)
+
+    manifest_path = root / "benchmark_manifest.json"
+    if manifest_path.is_file():
+        checked.append(str(manifest_path))
+        manifest = _load_json_object(manifest_path)
+        if manifest is None:
+            diffs.append("benchmark_manifest.json: invalid JSON object")
+        else:
+            if manifest.get("config_fingerprint") != current_fingerprint:
+                diffs.append(
+                    f"config_fingerprint: {_short_repr(manifest.get('config_fingerprint'))} != {_short_repr(current_fingerprint)}"
+                )
+            compare_components("benchmark_manifest.json", manifest.get("config_components"))
+    elif require_manifest:
+        diffs.append("benchmark_manifest.json: <missing> != present")
+
+    report_path = root / "benchmark_report.json"
+    if report_path.is_file():
+        checked.append(str(report_path))
+        report = _load_json_object(report_path)
+        if report is None:
+            diffs.append("benchmark_report.json: invalid JSON object")
+        else:
+            stored_fp = report.get("config_fingerprint")
+            if stored_fp is None:
+                controlled = report.get("controlled_constants") or {}
+                if isinstance(controlled, Mapping):
+                    stored_fp = controlled.get("config_fingerprint")
+            if stored_fp != current_fingerprint:
+                diffs.append(
+                    f"config_fingerprint: {_short_repr(stored_fp)} != {_short_repr(current_fingerprint)}"
+                )
+            stored_components = report.get("config_components")
+            if stored_components is None:
+                controlled = report.get("controlled_constants") or {}
+                if isinstance(controlled, Mapping):
+                    stored_components = controlled.get("config_components")
+            compare_components("benchmark_report.json", stored_components)
+
+    for cond_name, _arm, _ctap in BENCHMARK_CONDITIONS:
+        exp_cfg_path = root / cond_name / "experiment_config.json"
+        if not exp_cfg_path.is_file():
+            continue
+        checked.append(str(exp_cfg_path))
+        exp_cfg = _load_json_object(exp_cfg_path)
+        if exp_cfg is None:
+            diffs.append(f"{cond_name}/experiment_config.json: invalid JSON object")
+            continue
+        if exp_cfg.get("config_fingerprint") != current_fingerprint:
+            diffs.append(
+                f"{cond_name}/experiment_config.json.config_fingerprint: "
+                f"{_short_repr(exp_cfg.get('config_fingerprint'))} != {_short_repr(current_fingerprint)}"
+            )
+        if isinstance(exp_cfg.get("config_components"), Mapping):
+            _diff_component_values(
+                f"{cond_name}/experiment_config.json.config_components",
+                dict(exp_cfg["config_components"]),
+                dict(current_components),
+                diffs,
+            )
+
+    cell_metas = _scan_cell_meta(root)
+    for path, meta in cell_metas:
+        checked.append(str(path))
+        rel = path.relative_to(root) if root in path.parents else path
+        if meta is None:
+            diffs.append(f"{rel}: invalid JSON object")
+            continue
+        if meta.get("config_fingerprint") != current_fingerprint:
+            diffs.append(
+                f"{rel}.config_fingerprint: {_short_repr(meta.get('config_fingerprint'))} != {_short_repr(current_fingerprint)}"
+            )
+        compare_components(str(rel), meta.get("config_components"))
+        parts = path.parts
+        if len(parts) >= 4:
+            cond_from_path, tid_from_path, cell_from_path = parts[-4], parts[-3], parts[-2]
+            expected_run_id = f"{tid_from_path}_{cell_from_path}"
+            if meta.get("condition") not in (None, cond_from_path):
+                diffs.append(f"{rel}.condition: {_short_repr(meta.get('condition'))} != {_short_repr(cond_from_path)}")
+            if meta.get("target") not in (None, tid_from_path):
+                diffs.append(f"{rel}.target: {_short_repr(meta.get('target'))} != {_short_repr(tid_from_path)}")
+            if meta.get("run_id") not in (None, expected_run_id):
+                diffs.append(f"{rel}.run_id: {_short_repr(meta.get('run_id'))} != {_short_repr(expected_run_id)}")
+            if isinstance(meta.get("rep"), int):
+                suffix = cell_from_path.rsplit("_rep", 1)[-1]
+                if suffix.isdigit() and meta.get("rep") != int(suffix):
+                    diffs.append(f"{rel}.rep: {_short_repr(meta.get('rep'))} != {_short_repr(int(suffix))}")
+
+    if diffs:
+        raise BenchmarkResumeMismatchError(
+            "Cannot resume benchmark due to configuration mismatch:\n" + "\n".join(diffs)
+        )
+    return {
+        "config_fingerprint": current_fingerprint,
+        "checked_files": checked,
+        "cell_meta_count": len(cell_metas),
+    }
 
 
 def _summary_stats(values: list[float]) -> dict[str, float]:
@@ -101,18 +489,41 @@ def _is_cell_completed_and_valid(
     tid: str,
     arm_code: str,
     rep: int,
+    *,
+    expected_fingerprint: str | None = None,
 ) -> bool:
     cell_dir = cond_dir / tid / f"arm{arm_code}_rep{rep}"
     res_path = cell_dir / "run_result.json"
     eval_path = cell_dir / "eval.json"
-    if not res_path.is_file() or not eval_path.is_file():
+    meta_path = cell_dir / "cell_meta.json"
+
+    # Core files + resume fingerprint metadata must exist
+    if not res_path.is_file() or not eval_path.is_file() or not meta_path.is_file():
         return False
+
     try:
         res = json.loads(res_path.read_text(encoding="utf-8"))
         ev = json.loads(eval_path.read_text(encoding="utf-8"))
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    if res.get("run_id") != f"{tid}_arm{arm_code}_rep{rep}":
+
+    expected_run_id = f"{tid}_arm{arm_code}_rep{rep}"
+    if expected_fingerprint is not None and (
+        not meta or meta.get("config_fingerprint") != expected_fingerprint
+    ):
+        # If fingerprint expected, meta must exist and match
+        return False
+
+    if meta.get("run_id") not in (None, expected_run_id):
+        return False
+    if meta.get("condition") not in (None, cond_dir.name):
+        return False
+    if meta.get("target") not in (None, tid):
+        return False
+    if meta.get("rep") not in (None, rep):
+        return False
+    if res.get("run_id") != expected_run_id:
         return False
     if res.get("status") not in (RESULT_OK, RESULT_BROKEN):
         return False
@@ -274,6 +685,7 @@ def render_benchmark_markdown(report: dict[str, Any]) -> str:
         f"# 5-Condition Empirical Benchmark Report (`{report['benchmark_id']}`)",
         "",
         f"- **Schema:** `{report['schema_version']}`",
+        f"- **Config Fingerprint:** `{report.get('config_fingerprint', '')}`",
         f"- **Evidence Tier:** `{report['evidence_tier']}`",
         f"- **Experimental Backend:** `{report['experimental']}`",
         f"- **Agent Policy Mode (Arm D):** `{ctrl['agent_mode']}`",
@@ -362,9 +774,30 @@ def run_full_benchmark(
     provenance = collect_provenance(target_info)
 
     shared_splits = benchmark_root / "shared_splits"
-    need_splits = not resume or any(
-        not (shared_splits / f"{tid}.manifest.json").is_file()
-        for tid in cfg.targets
+    manifest_path = benchmark_root / "benchmark_manifest.json"
+    existing_artifacts = _benchmark_completed_artifacts_exist(benchmark_root) if resume else False
+    if resume and existing_artifacts and not manifest_path.is_file():
+        raise BenchmarkResumeMismatchError(
+            "Cannot resume benchmark due to configuration mismatch:\n"
+            "benchmark_manifest.json: <missing> != present; "
+            "legacy/unfingerprinted benchmark directories must not be resumed"
+        )
+    if resume and any(shared_splits.glob("*")) and not manifest_path.is_file():
+        raise BenchmarkResumeMismatchError(
+            "Cannot resume benchmark due to configuration mismatch:\n"
+            "benchmark_manifest.json: <missing> != present; "
+            "existing shared splits lack benchmark configuration fingerprint"
+        )
+
+    need_splits = (
+        not resume
+        or (
+            not existing_artifacts
+            and any(
+                not (shared_splits / f"{tid}.manifest.json").is_file()
+                for tid in cfg.targets
+            )
+        )
     )
     if need_splits:
         generate_splits(cfg, shared_splits, cfg.targets)
@@ -372,6 +805,43 @@ def run_full_benchmark(
     if not all(disjoint_map.values()):
         raise RuntimeError(
             f"shared benchmark splits failed disjointness check: {disjoint_map}"
+        )
+
+    # Create backend sample first for fingerprint computation
+    factory = backend_factory or make_backend
+    backend_sample = factory(cfg)
+
+    # Compute benchmark configuration fingerprint for resume validation
+    split_hashes = compute_split_hashes(shared_splits, list(cfg.targets))
+    current_fingerprint, components = compute_benchmark_config_fingerprint(
+        cfg,
+        backend=backend_sample,
+        agent_mode=effective_agent_mode,
+        deep_re=deep_re,
+        split_hashes=split_hashes,
+        agent_budget_policy=AgentBudgetPolicy(),
+    )
+
+    # Write benchmark manifest on first run (not on resume)
+    if not manifest_path.is_file():
+        manifest = {
+            "schema_version": BENCHMARK_MANIFEST_SCHEMA_VERSION,
+            "benchmark_schema_version": BENCHMARK_SCHEMA_VERSION,
+            "benchmark_id": benchmark_root.name,
+            "config_fingerprint": current_fingerprint,
+            "config_components": components,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "kind": "benchmark_manifest",
+        }
+        _write_json_atomic(manifest_path, manifest)
+
+    # Validate resume configuration before any cell execution
+    if resume and existing_artifacts:
+        _validate_resume_configuration(
+            benchmark_root,
+            current_fingerprint,
+            components,
+            require_manifest=True,
         )
 
     re_cache_dir = benchmark_root / "re_cache"
@@ -394,7 +864,7 @@ def run_full_benchmark(
         if not (resume and exp_cfg_path.is_file()):
             exp_cfg_path.write_text(
                 json.dumps(
-                    {**cfg_cond.to_dict(redact=True), "provenance": provenance},
+                    {**cfg_cond.to_dict(redact=True), "provenance": provenance, "config_fingerprint": current_fingerprint, "config_components": components},
                     indent=2,
                     sort_keys=True,
                 ),
@@ -422,7 +892,12 @@ def run_full_benchmark(
                     run_ids.append(run_id)
                     out_dir = cond_dir / tid / f"arm{arm_code}_rep{rep}"
                     if resume and _is_cell_completed_and_valid(
-                        cfg_cond, cond_dir, tid, arm_code, rep
+                        cfg_cond,
+                        cond_dir,
+                        tid,
+                        arm_code,
+                        rep,
+                        expected_fingerprint=current_fingerprint,
                     ):
                         skipped_cells += 1
                         if progress:
@@ -452,6 +927,20 @@ def run_full_benchmark(
                     if progress:
                         print(f"[bench] {cond_name}/{run_id} ...", flush=True)
                     res = run_arm(ctx)
+                    # Write cell metadata for resume fingerprint validation
+                    cell_dir = cond_dir / tid / f"arm{arm_code}_rep{rep}"
+                    meta = {
+                        "config_fingerprint": current_fingerprint,
+                        "config_components": components,
+                        "condition": cond_name,
+                        "target": tid,
+                        "rep": rep,
+                        "run_id": run_id,
+                        "agent_mode": ctx.agent_mode,
+                        "deep_re": ctx.deep_re,
+                        "ctap_enabled": ctx.ctap_enabled,
+                    }
+                    _write_json_atomic(cell_dir / "cell_meta.json", meta)
                     executed_cells += 1
                     if progress:
                         print(
@@ -488,7 +977,12 @@ def run_full_benchmark(
                 run_dir = cond_dir / tid / f"arm{arm_code}_rep{rep}"
                 eval_file = run_dir / "eval.json"
                 if resume and eval_file.is_file() and _is_cell_completed_and_valid(
-                    cfg_cond, cond_dir, tid, arm_code, rep
+                    cfg_cond,
+                    cond_dir,
+                    tid,
+                    arm_code,
+                    rep,
+                    expected_fingerprint=current_fingerprint,
                 ):
                     ev_res = json.loads(eval_file.read_text(encoding="utf-8"))
                 else:
@@ -581,6 +1075,8 @@ def run_full_benchmark(
 
     report: dict[str, Any] = {
         "schema_version": BENCHMARK_SCHEMA_VERSION,
+        "config_fingerprint": current_fingerprint,
+        "config_components": components,
         "benchmark_id": benchmark_root.name,
         "started_at": started,
         "ended_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -596,6 +1092,8 @@ def run_full_benchmark(
         },
         "controlled_constants": {
             "conditions": [c[0] for c in BENCHMARK_CONDITIONS],
+            "config_fingerprint": current_fingerprint,
+            "config_components": components,
             "targets": list(cfg.targets),
             "repetitions": int(cfg.repetitions),
             "agent_mode": effective_agent_mode,

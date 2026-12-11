@@ -1160,6 +1160,8 @@ def verify_benchmark_suite(
             "zero_cross_agent_when_disabled": False,
             "no_terminate_in_pool": False,
             "no_planner_llm_calls": False,
+            "config_fingerprint_ok": False,
+            "config_fingerprints": {},
             "conditions": {},
         }
 
@@ -1179,6 +1181,60 @@ def verify_benchmark_suite(
     no_terminate_in_pool = True
     no_planner_llm_calls = True
 
+    config_fingerprint_ok = True
+    config_fingerprints: dict[str, str] = {}
+
+    def add_fp_error(message: str) -> None:
+        nonlocal config_fingerprint_ok
+        config_fingerprint_ok = False
+        errors.append(message)
+
+    root_fingerprint: str | None = None
+    root_components: dict[str, Any] | None = None
+    manifest_path = root / "benchmark_manifest.json"
+    if not manifest_path.is_file():
+        add_fp_error(f"MISSING CONFIG FINGERPRINT METADATA: {manifest_path}")
+    else:
+        manifest = _load(manifest_path)
+        if not isinstance(manifest, dict):
+            add_fp_error(f"INVALID benchmark_manifest.json: {manifest_path}")
+        else:
+            fp_value = manifest.get("config_fingerprint")
+            components_value = manifest.get("config_components")
+            if not isinstance(fp_value, str) or not fp_value:
+                add_fp_error("MISSING config_fingerprint in benchmark_manifest.json")
+            else:
+                root_fingerprint = fp_value
+                config_fingerprints["benchmark_manifest.json"] = fp_value
+            if not isinstance(components_value, dict) or not components_value:
+                add_fp_error("MISSING config_components in benchmark_manifest.json")
+            else:
+                root_components = components_value
+
+    report_path = root / "benchmark_report.json"
+    if report_path.is_file():
+        report = _load(report_path)
+        if not isinstance(report, dict):
+            add_fp_error(f"INVALID benchmark_report.json: {report_path}")
+        else:
+            report_fp = report.get("config_fingerprint")
+            controlled = report.get("controlled_constants") or {}
+            if report_fp is None and isinstance(controlled, dict):
+                report_fp = controlled.get("config_fingerprint")
+            if not isinstance(report_fp, str) or not report_fp:
+                add_fp_error("MISSING config_fingerprint in benchmark_report.json")
+            else:
+                config_fingerprints["benchmark_report.json"] = report_fp
+                if root_fingerprint is not None and report_fp != root_fingerprint:
+                    add_fp_error("CONFIG FINGERPRINT MISMATCH in benchmark_report.json")
+            report_components = report.get("config_components")
+            if report_components is None and isinstance(controlled, dict):
+                report_components = controlled.get("config_components")
+            if not isinstance(report_components, dict) or not report_components:
+                add_fp_error("MISSING config_components in benchmark_report.json")
+            elif root_components is not None and report_components != root_components:
+                add_fp_error("CONFIG COMPONENTS MISMATCH in benchmark_report.json")
+
     for cond_name, arm_code, ctap_expected in expected_conds:
         cond_dir = root / cond_name
         if not cond_dir.is_dir():
@@ -1189,7 +1245,21 @@ def verify_benchmark_suite(
         if not isinstance(exp_cfg_raw, dict):
             errors.append(f"MISSING/INVALID experiment_config.json in {cond_dir}")
             budgets_and_splits_matched = False
+            add_fp_error(f"MISSING/INVALID config fingerprint metadata in {cond_dir}")
             continue
+
+        exp_fp = exp_cfg_raw.get("config_fingerprint")
+        exp_components = exp_cfg_raw.get("config_components")
+        if not isinstance(exp_fp, str) or not exp_fp:
+            add_fp_error(f"MISSING config_fingerprint in {cond_name}/experiment_config.json")
+        else:
+            config_fingerprints[f"{cond_name}/experiment_config.json"] = exp_fp
+            if root_fingerprint is not None and exp_fp != root_fingerprint:
+                add_fp_error(f"CONFIG FINGERPRINT MISMATCH in {cond_name}/experiment_config.json")
+        if not isinstance(exp_components, dict) or not exp_components:
+            add_fp_error(f"MISSING config_components in {cond_name}/experiment_config.json")
+        elif root_components is not None and exp_components != root_components:
+            add_fp_error(f"CONFIG COMPONENTS MISMATCH in {cond_name}/experiment_config.json")
 
         # Reconstruct ExperimentConfig from saved experiment_config.json (or expected_cfg)
         if expected_cfg is not None:
@@ -1282,6 +1352,41 @@ def verify_benchmark_suite(
             budgets_and_splits_matched = False
             errors.append(f"SPLIT HASH MISMATCH across conditions in {cond_name}")
 
+        # Every completed cell must carry matching CTAP-safe resume fingerprint metadata.
+        targets_for_cells = list(cfg_cond.targets or exp_cfg_raw.get("targets") or [])
+        for tid in targets_for_cells:
+            for rep in range(int(cfg_cond.repetitions)):
+                run_id = f"{tid}_arm{arm_code}_rep{rep}"
+                cell_dir = cond_dir / tid / f"arm{arm_code}_rep{rep}"
+                meta_path = cell_dir / "cell_meta.json"
+                if not meta_path.is_file():
+                    add_fp_error(f"MISSING cell_meta.json for {cond_name}/{run_id}")
+                    continue
+                cell_meta = _load(meta_path)
+                if not isinstance(cell_meta, dict):
+                    add_fp_error(f"INVALID cell_meta.json for {cond_name}/{run_id}")
+                    continue
+                cell_fp = cell_meta.get("config_fingerprint")
+                if not isinstance(cell_fp, str) or not cell_fp:
+                    add_fp_error(f"MISSING config_fingerprint in {cond_name}/{run_id}/cell_meta.json")
+                    continue
+                config_fingerprints[f"{cond_name}/{run_id}/cell_meta.json"] = cell_fp
+                if root_fingerprint is not None and cell_fp != root_fingerprint:
+                    add_fp_error(f"CONFIG FINGERPRINT MISMATCH in {cond_name}/{run_id}/cell_meta.json")
+                cell_components = cell_meta.get("config_components")
+                if not isinstance(cell_components, dict) or not cell_components:
+                    add_fp_error(f"MISSING config_components in {cond_name}/{run_id}/cell_meta.json")
+                elif root_components is not None and cell_components != root_components:
+                    add_fp_error(f"CONFIG COMPONENTS MISMATCH in {cond_name}/{run_id}/cell_meta.json")
+                if cell_meta.get("condition") not in (None, cond_name):
+                    add_fp_error(f"CONDITION MISMATCH in {cond_name}/{run_id}/cell_meta.json")
+                if cell_meta.get("target") not in (None, tid):
+                    add_fp_error(f"TARGET MISMATCH in {cond_name}/{run_id}/cell_meta.json")
+                if cell_meta.get("rep") not in (None, rep):
+                    add_fp_error(f"REP MISMATCH in {cond_name}/{run_id}/cell_meta.json")
+                if cell_meta.get("run_id") not in (None, run_id):
+                    add_fp_error(f"RUN_ID MISMATCH in {cond_name}/{run_id}/cell_meta.json")
+
         # Arm D ledger checks (ctap_enabled=False isolation, 0 TERMINATE, 0 planner LLM calls)
         if arm_code == "D":
             ledger_path = cond_dir / "ledger.sqlite"
@@ -1345,6 +1450,7 @@ def verify_benchmark_suite(
         and zero_cross_when_disabled
         and no_terminate_in_pool
         and no_planner_llm_calls
+        and config_fingerprint_ok
     )
     return {
         "ok": ok,
@@ -1355,5 +1461,7 @@ def verify_benchmark_suite(
         "zero_cross_agent_when_disabled": zero_cross_when_disabled,
         "no_terminate_in_pool": no_terminate_in_pool,
         "no_planner_llm_calls": no_planner_llm_calls,
+        "config_fingerprint_ok": config_fingerprint_ok,
+        "config_fingerprints": config_fingerprints,
         "conditions": cond_results,
     }

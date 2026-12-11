@@ -292,7 +292,7 @@ def cmd_benchmark(args) -> int:
     """Resumable 5-condition empirical benchmark across A, B, C, D-noCTAP, D+CTAP."""
     from .agent_runtime import AGENT_MODE_DETERMINISTIC, normalize_agent_mode
     from .backend import DEFAULT_GEMINI_MODEL, BackendError
-    from .benchmark import run_full_benchmark
+    from .benchmark import BenchmarkResumeMismatchError, run_full_benchmark
     from .verify import frozen_token_budget
 
     if args.config is None and args.backend == "mock":
@@ -351,6 +351,9 @@ def cmd_benchmark(args) -> int:
             deep_re=deep_re,
             resume=resume,
         )
+    except BenchmarkResumeMismatchError as exc:
+        print(f"ERROR: benchmark resume config mismatch: {exc}", file=sys.stderr)
+        return 2
     except BackendError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
