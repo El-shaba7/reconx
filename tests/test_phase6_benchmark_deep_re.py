@@ -9,6 +9,7 @@ from typing import Any
 
 from reconx.__main__ import main as cli_main
 from reconx.agent_runtime import AGENT_MODE_LLM
+from reconx.backend import MockBackend
 from reconx.benchmark import (
     BENCHMARK_CONDITIONS,
     BENCHMARK_SCHEMA_VERSION,
@@ -41,12 +42,12 @@ def test_inspect_disassembly_and_deep_re_preanalysis_caching_and_sanitization(
     monkeypatch.setattr(
         deep_re_cache,
         "detect_rizin_version",
-        lambda exe: "0.7.0" if exe else deep_re_cache.TOOL_UNAVAILABLE,
+        lambda exe, limits=None, **_kwargs: "0.7.0" if exe else deep_re_cache.TOOL_UNAVAILABLE,
     )
     monkeypatch.setattr(
         deep_re_cache,
         "detect_ghidra_version",
-        lambda exe: "11.2" if exe else deep_re_cache.TOOL_UNAVAILABLE,
+        lambda exe, limits=None, **_kwargs: "11.2" if exe else deep_re_cache.TOOL_UNAVAILABLE,
     )
     monkeypatch.setattr(
         ta,
@@ -223,7 +224,13 @@ def test_full_5_condition_benchmark_and_resume_with_mock_backend(
     assert eng["no_planner_llm_calls"] is True
 
     # Independent suite verification passes with 0 errors
-    suite_ver = verify_benchmark_suite(bench_root)
+    suite_ver = verify_benchmark_suite(
+        bench_root,
+        expected_cfg=cfg,
+        expected_agent_mode=AGENT_MODE_LLM,
+        expected_deep_re=True,
+        expected_backend=MockBackend(max_tokens=FROZEN_MAX_TOKENS),
+    )
     assert suite_ver["ok"] is True, suite_ver["errors"]
 
     conds = report["empirical_observations"]["conditions"]
@@ -345,5 +352,9 @@ def test_benchmark_resume_cleans_partial_ledger_collision(
     assert report["resume_stats"]["executed_cells"] == 5
     assert report["resume_stats"]["skipped_cells"] == 0
     assert not (partial_cell_dir / "stale.txt").exists()
-    suite_ver = verify_benchmark_suite(bench_root)
+    suite_ver = verify_benchmark_suite(
+        bench_root,
+        expected_cfg=cfg,
+        expected_backend=MockBackend(max_tokens=FROZEN_MAX_TOKENS),
+    )
     assert suite_ver["ok"] is True, suite_ver["errors"]

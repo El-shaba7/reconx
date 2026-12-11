@@ -40,9 +40,11 @@ metric, and ``run_result.json`` deliberately contains no evaluation field.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -1147,6 +1149,12 @@ def verify_benchmark_suite(
     benchmark_dir: str | Path,
     *,
     expected_cfg: ExperimentConfig | None = None,
+    expected_agent_mode: str | None = None,
+    expected_deep_re: bool | None = None,
+    expected_backend: Any | None = None,
+    backend_factory: Callable[[ExperimentConfig], Any] | None = None,
+    agent_budget_policy: Any | None = None,
+    analysis_tool_settings: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Verify every condition directory inside a 5-condition benchmark output root."""
     root = Path(benchmark_dir)
@@ -1234,6 +1242,95 @@ def verify_benchmark_suite(
                 add_fp_error("MISSING config_components in benchmark_report.json")
             elif root_components is not None and report_components != root_components:
                 add_fp_error("CONFIG COMPONENTS MISMATCH in benchmark_report.json")
+
+    # Independent recomputation: stored metadata agreeing with itself is not
+    # proof. When an expected config is supplied, rebuild the canonical
+    # components from that config plus actual split bytes in every condition.
+    independent_fingerprint: str | None = None
+    independent_components: dict[str, Any] | None = None
+    if expected_cfg is None:
+        add_fp_error("MISSING expected_cfg for independent benchmark fingerprint verification")
+    else:
+        backend_obj = expected_backend
+        if backend_obj is None and backend_factory is not None:
+            try:
+                backend_obj = backend_factory(expected_cfg)
+            except Exception as exc:  # noqa: BLE001 - verification must report, not crash
+                add_fp_error(f"INDEPENDENT FINGERPRINT BACKEND RESOLUTION FAILED: {type(exc).__name__}: {exc}")
+        if backend_obj is None:
+            try:
+                from .runner import make_backend
+
+                backend_obj = make_backend(expected_cfg)
+            except Exception as exc:  # noqa: BLE001 - verification must report, not crash
+                add_fp_error(f"INDEPENDENT FINGERPRINT BACKEND RESOLUTION FAILED: {type(exc).__name__}: {exc}")
+
+        recomputed_splits: dict[str, dict[str, str]] | None = None
+        splits_ok = True
+        for _cond_name, _arm_code, _ctap in expected_conds:
+            cond_hashes: dict[str, dict[str, str]] = {}
+            for _tid in expected_cfg.targets:
+                cond_hashes[_tid] = {}
+                for _split_name in ("initial", "refinement", "heldout"):
+                    _sp = root / _cond_name / "splits" / f"{_tid}.{_split_name}.hex"
+                    if not _sp.is_file():
+                        add_fp_error(f"MISSING SPLIT FILE for independent fingerprint in {_cond_name}: {_sp.name}")
+                        splits_ok = False
+                        continue
+                    cond_hashes[_tid][_split_name] = hashlib.sha256(_sp.read_bytes()).hexdigest()
+            if splits_ok:
+                if recomputed_splits is None:
+                    recomputed_splits = cond_hashes
+                elif cond_hashes != recomputed_splits:
+                    add_fp_error(f"SPLIT HASH MISMATCH across conditions (independent recomputation) in {_cond_name}")
+                    splits_ok = False
+
+        if splits_ok and recomputed_splits is not None and backend_obj is not None:
+            try:
+                from .benchmark import compute_benchmark_config_fingerprint
+
+                _mode = expected_agent_mode
+                _deep = expected_deep_re
+                if _mode is None or _deep is None:
+                    _report_for_mode = _load(report_path) if report_path.is_file() else None
+                    _controlled = (
+                        _report_for_mode.get("controlled_constants")
+                        if isinstance(_report_for_mode, dict)
+                        else None
+                    )
+                    if not isinstance(_controlled, dict):
+                        _controlled = {}
+                    if _mode is None:
+                        _mode = str(_controlled.get("agent_mode") or "deterministic")
+                    if _deep is None:
+                        _deep = bool(_controlled.get("deep_re", False))
+                independent_fingerprint, independent_components = (
+                    compute_benchmark_config_fingerprint(
+                        expected_cfg,
+                        backend=backend_obj,
+                        agent_mode=_mode,
+                        deep_re=bool(_deep),
+                        split_hashes=recomputed_splits,
+                        agent_budget_policy=agent_budget_policy,
+                        analysis_tool_settings=analysis_tool_settings,
+                    )
+                )
+                config_fingerprints["independent_recomputation"] = independent_fingerprint
+            except Exception as exc:  # noqa: BLE001 - verification must report, not crash
+                add_fp_error(f"INDEPENDENT FINGERPRINT RECOMPUTATION FAILED: {type(exc).__name__}: {exc}")
+        if independent_fingerprint is not None:
+            if root_fingerprint is not None and independent_fingerprint != root_fingerprint:
+                add_fp_error("CONFIG FINGERPRINT MISMATCH (independent recomputation vs benchmark_manifest.json)")
+            if root_components is not None and independent_components != root_components:
+                _differing = sorted(
+                    str(key)
+                    for key in set(root_components) | set(independent_components or {})
+                    if root_components.get(key) != (independent_components or {}).get(key)
+                )
+                add_fp_error(
+                    "CONFIG COMPONENTS MISMATCH (independent recomputation vs benchmark_manifest.json): "
+                    + ",".join(_differing)
+                )
 
     for cond_name, arm_code, ctap_expected in expected_conds:
         cond_dir = root / cond_name
@@ -1341,8 +1438,6 @@ def verify_benchmark_suite(
                     budgets_and_splits_matched = False
                     errors.append(f"MISSING SPLIT FILE in {cond_name}: {sp.name}")
                 else:
-                    import hashlib
-
                     split_hashes[f"{tid}.{split_name}"] = hashlib.sha256(
                         sp.read_bytes()
                     ).hexdigest()

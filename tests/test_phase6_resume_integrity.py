@@ -15,6 +15,7 @@ from reconx.agent_runtime import AGENT_MODE_DETERMINISTIC, AGENT_MODE_LLM
 from reconx.backend import MockBackend
 from reconx.benchmark import (
     BenchmarkResumeMismatchError,
+    _sanitize_backend_describe,
     compute_benchmark_config_fingerprint,
     run_full_benchmark,
 )
@@ -295,3 +296,158 @@ def test_cli_resume_mismatch_exit_2_and_matching_resume_success(tmp_path, built_
     assert rc_mismatch == 2
     assert "mismatch" in captured.err.lower()
     assert "reps" in captured.err or "rep" in captured.err
+
+
+def _rewrite_all_fingerprints(root: Path, fingerprint: str, components: dict) -> None:
+    manifest_path = root / "benchmark_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["config_fingerprint"] = fingerprint
+    manifest["config_components"] = components
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+
+    report_path = root / "benchmark_report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["config_fingerprint"] = fingerprint
+    report["config_components"] = components
+    if isinstance(report.get("controlled_constants"), dict):
+        report["controlled_constants"]["config_fingerprint"] = fingerprint
+        report["controlled_constants"]["config_components"] = components
+    report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
+
+    for exp_cfg_path in sorted(root.glob("*/experiment_config.json")):
+        exp_cfg = json.loads(exp_cfg_path.read_text(encoding="utf-8"))
+        exp_cfg["config_fingerprint"] = fingerprint
+        exp_cfg["config_components"] = components
+        exp_cfg_path.write_text(json.dumps(exp_cfg, indent=2, sort_keys=True), encoding="utf-8")
+
+    for cell_meta_path in sorted(root.glob("*/*/arm*_rep*/cell_meta.json")):
+        cell_meta = json.loads(cell_meta_path.read_text(encoding="utf-8"))
+        cell_meta["config_fingerprint"] = fingerprint
+        cell_meta["config_components"] = components
+        cell_meta_path.write_text(json.dumps(cell_meta, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def test_backend_metadata_sanitization_redacts_nested_secrets_urls_and_headers():
+    secret_a = "secret-alpha-123"
+    secret_b = "secret-beta-456"
+    data = {
+        "kind": "openai_compat",
+        "model": "test-model",
+        "base_url": f"https://user:{secret_a}@example.test/v1?api_key={secret_a}&mode=ok",
+        "api_key": secret_a,
+        "extra_headers": {
+            "Authorization": f"Bearer {secret_a}",
+            "X-Normal": "visible",
+        },
+        "extra_body": {
+            "access_token": secret_a,
+            "nested": {"client_secret": secret_a, "items": [{"token": secret_a}, "Bearer " + secret_a]},
+            "note": f"api_key={secret_a} https://user:{secret_a}@host.test/x?token={secret_a}",
+        },
+    }
+    changed = copy.deepcopy(data)
+    changed["base_url"] = f"https://other:{secret_b}@example.test/v1?api_key={secret_b}&mode=ok"
+    changed["api_key"] = secret_b
+    changed["extra_headers"]["Authorization"] = f"Bearer {secret_b}"
+    changed["extra_body"]["access_token"] = secret_b
+    changed["extra_body"]["nested"]["client_secret"] = secret_b
+    changed["extra_body"]["nested"]["items"] = [{"token": secret_b}, "Bearer " + secret_b]
+    changed["extra_body"]["note"] = f"api_key={secret_b} https://user:{secret_b}@host.test/x?token={secret_b}"
+
+    sanitized = _sanitize_backend_describe(data)
+    sanitized_changed = _sanitize_backend_describe(changed)
+    serialized = json.dumps(sanitized, sort_keys=True)
+
+    assert secret_a not in serialized
+    assert secret_b not in json.dumps(sanitized_changed, sort_keys=True)
+    assert "api_key" not in sanitized
+    assert sanitized["base_url"].startswith("https://[REDACTED]:[REDACTED]@example.test/v1?")
+    assert "mode=ok" in sanitized["base_url"]
+    assert sanitized["extra_headers"] == {
+        "Authorization": "[REDACTED]",
+        "X-Normal": "visible",
+    }
+    assert sanitized["extra_body"]["access_token"] == "[REDACTED]"
+    assert sanitized["extra_body"]["nested"]["client_secret"] == "[REDACTED]"
+    # Secret rotation alone must not change sanitized backend identity.
+    assert sanitized == sanitized_changed
+
+
+def test_verify_rejects_consistently_rewritten_metadata_against_expected_cfg(tmp_path, built_targets):
+    root = tmp_path / "bench_consistent_tamper"
+    _report, cfg = _run_mock_benchmark(root)
+    manifest = json.loads((root / "benchmark_manifest.json").read_text(encoding="utf-8"))
+    stored_components = manifest["config_components"]
+    changed_cfg = copy.deepcopy(cfg)
+    changed_cfg.model_seed += 1
+    tampered_fp, tampered_components = compute_benchmark_config_fingerprint(
+        changed_cfg,
+        backend=MockBackend(max_tokens=FROZEN_MAX_TOKENS),
+        agent_mode=AGENT_MODE_DETERMINISTIC,
+        deep_re=False,
+        split_hashes=stored_components["split_hashes"],
+        analysis_tool_settings=stored_components["analysis_tool_settings"],
+    )
+    _rewrite_all_fingerprints(root, tampered_fp, tampered_components)
+
+    suite = verify_benchmark_suite(
+        root,
+        expected_cfg=cfg,
+        expected_agent_mode=AGENT_MODE_DETERMINISTIC,
+        expected_deep_re=False,
+        expected_backend=MockBackend(max_tokens=FROZEN_MAX_TOKENS),
+    )
+    assert suite["ok"] is False
+    assert suite["config_fingerprint_ok"] is False
+    assert any("independent recomputation" in error for error in suite["errors"])
+
+
+def test_verify_rejects_split_tamper_even_when_all_conditions_match_each_other(tmp_path, built_targets):
+    root = tmp_path / "bench_split_tamper"
+    _report, cfg = _run_mock_benchmark(root)
+    # Mutate the same actual split input in shared + every condition copy so
+    # cross-condition split agreement still holds, but stored components no longer
+    # match independently recomputed split hashes.
+    split_paths = [root / "shared_splits" / "pktdec.initial.hex"]
+    split_paths.extend(sorted(root.glob("*/splits/pktdec.initial.hex")))
+    for split_path in split_paths:
+        split_path.write_bytes(split_path.read_bytes() + b"\n")
+
+    suite = verify_benchmark_suite(
+        root,
+        expected_cfg=cfg,
+        expected_agent_mode=AGENT_MODE_DETERMINISTIC,
+        expected_deep_re=False,
+        expected_backend=MockBackend(max_tokens=FROZEN_MAX_TOKENS),
+    )
+    assert suite["ok"] is False
+    assert suite["config_fingerprint_ok"] is False
+    assert any("independent recomputation" in error for error in suite["errors"])
+
+
+def test_missing_malformed_and_partial_condition_metadata_reject_resume(tmp_path, built_targets):
+    root = tmp_path / "bench_condition_metadata"
+    _report, cfg = _run_mock_benchmark(root)
+    arm_b_cfg = root / "arm_b" / "experiment_config.json"
+    original_arm_b = arm_b_cfg.read_bytes()
+
+    arm_b_cfg.unlink()
+    before = _snapshot(root)
+    with pytest.raises(BenchmarkResumeMismatchError, match="arm_b/experiment_config.json"):
+        _resume(cfg, root)
+    assert _snapshot(root) == before
+
+    arm_b_cfg.write_bytes(original_arm_b)
+    arm_b_cfg.write_text("{broken json", encoding="utf-8")
+    before = _snapshot(root)
+    with pytest.raises(BenchmarkResumeMismatchError, match="arm_b/experiment_config.json"):
+        _resume(cfg, root)
+    assert _snapshot(root) == before
+
+    parsed = json.loads(original_arm_b.decode("utf-8"))
+    parsed.pop("config_components", None)
+    arm_b_cfg.write_text(json.dumps(parsed, indent=2, sort_keys=True), encoding="utf-8")
+    before = _snapshot(root)
+    with pytest.raises(BenchmarkResumeMismatchError, match="config_components"):
+        _resume(cfg, root)
+    assert _snapshot(root) == before

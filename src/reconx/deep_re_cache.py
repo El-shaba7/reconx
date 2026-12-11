@@ -45,20 +45,51 @@ def _decode_output(data: bytes | str | None) -> str:
     return str(data)
 
 
-def detect_rizin_version(exe: str | Path | None) -> str:
+def _effective_limits(
+    limits: Any | None,
+    *,
+    timeout_s: float,
+    mem_mb: int,
+    out_cap_bytes: int,
+) -> tuple[float, int, int]:
+    timeout = float(timeout_s)
+    mem = int(mem_mb)
+    out_cap = int(out_cap_bytes)
+    if limits is not None:
+        timeout = min(timeout, _as_float(getattr(limits, "timeout_s", timeout), timeout))
+        mem = min(mem, _as_int(getattr(limits, "mem_mb", mem), mem))
+        out_cap = min(out_cap, _as_int(getattr(limits, "out_cap_bytes", out_cap), out_cap))
+    return max(timeout, 0.0), max(mem, 1), max(out_cap, 1)
+
+
+def detect_rizin_version(
+    exe: str | Path | None,
+    limits: Any | None = None,
+    *,
+    timeout_s: float | None = None,
+    mem_mb: int | None = None,
+    out_cap_bytes: int | None = None,
+) -> str:
     """Return the sanitized Rizin version token, or ``unavailable``.
 
     This helper never raises for a missing or failing optional tool.
+    Explicit probes are capped by both built-in maxima and caller limits.
     """
     if exe is None or str(exe).strip() == "":
         return TOOL_UNAVAILABLE
+    eff_timeout, eff_mem, eff_out = _effective_limits(
+        limits,
+        timeout_s=5.0 if timeout_s is None else float(timeout_s),
+        mem_mb=256 if mem_mb is None else int(mem_mb),
+        out_cap_bytes=4096 if out_cap_bytes is None else int(out_cap_bytes),
+    )
     try:
         obs = run_observed(
             [str(exe), "-v"],
             b"",
-            timeout_s=5.0,
-            mem_mb=256,
-            out_cap_bytes=4096,
+            timeout_s=eff_timeout,
+            mem_mb=eff_mem,
+            out_cap_bytes=eff_out,
             env=BASE_ENV,
         )
     except (ContainmentError, OSError, RuntimeError, TypeError, ValueError):
@@ -69,9 +100,9 @@ def detect_rizin_version(exe: str | Path | None) -> str:
     return _sanitize_version_token(text)
 
 
-def _detect_rizin_version(rizin_path: str | Path | None) -> str:
+def _detect_rizin_version(rizin_path: str | Path | None, limits: Any | None = None) -> str:
     """Compatibility name for the required lightweight Rizin version probe."""
-    return detect_rizin_version(rizin_path)
+    return detect_rizin_version(rizin_path, limits=limits)
 
 
 def _parse_properties_version(path: Path) -> str | None:
@@ -101,12 +132,20 @@ def _parse_properties_version(path: Path) -> str | None:
     return None
 
 
-def detect_ghidra_version(exe: str | Path | None) -> str:
+def detect_ghidra_version(
+    exe: str | Path | None,
+    limits: Any | None = None,
+    *,
+    timeout_s: float | None = None,
+    mem_mb: int | None = None,
+    out_cap_bytes: int | None = None,
+) -> str:
     """Return the sanitized Ghidra version token, or ``unavailable``.
 
     Preference is given to ``application.properties``; a bounded headless
     invocation is used only as fallback.  This helper never raises for a
-    missing/failing optional tool.
+    missing/failing optional tool. Command probes are capped by both the
+    built-in maxima and any caller-provided limits.
     """
     if exe is None or str(exe).strip() == "":
         return TOOL_UNAVAILABLE
@@ -143,13 +182,19 @@ def detect_ghidra_version(exe: str | Path | None) -> str:
             if token:
                 return token
 
+    eff_timeout, eff_mem, eff_out = _effective_limits(
+        limits,
+        timeout_s=10.0 if timeout_s is None else float(timeout_s),
+        mem_mb=256 if mem_mb is None else int(mem_mb),
+        out_cap_bytes=8192 if out_cap_bytes is None else int(out_cap_bytes),
+    )
     try:
         obs = run_observed(
             [str(exe)],
             b"",
-            timeout_s=10.0,
-            mem_mb=256,
-            out_cap_bytes=8192,
+            timeout_s=eff_timeout,
+            mem_mb=eff_mem,
+            out_cap_bytes=eff_out,
             env=BASE_ENV,
         )
     except (ContainmentError, OSError, RuntimeError, TypeError, ValueError):
@@ -160,9 +205,9 @@ def detect_ghidra_version(exe: str | Path | None) -> str:
     return _sanitize_version_token(text)
 
 
-def _detect_ghidra_version(ghidra_path: str | Path | None) -> str:
+def _detect_ghidra_version(ghidra_path: str | Path | None, limits: Any | None = None) -> str:
     """Compatibility name for the required lightweight Ghidra version probe."""
-    return detect_ghidra_version(ghidra_path)
+    return detect_ghidra_version(ghidra_path, limits=limits)
 
 
 def _normalize_extra_value(value: Any) -> Any:
@@ -272,9 +317,12 @@ def deep_re_environment_identity(
     PATH discovery: callers that resolved tool paths pass them explicitly.
     """
     if limits is not None:
-        timeout_sec = _as_float(getattr(limits, "timeout_s", timeout_sec), timeout_sec)
-        mem_mb = _as_int(getattr(limits, "mem_mb", mem_mb), mem_mb)
-        max_output_bytes = _as_int(getattr(limits, "out_cap_bytes", max_output_bytes), max_output_bytes)
+        # Effective limits are strictly caller-capped: explicit defaults or
+        # analysis_settings may lower them, but never raise them above limits.
+        timeout_sec = min(timeout_sec, _as_float(getattr(limits, "timeout_s", timeout_sec), timeout_sec))
+        ghidra_timeout_sec = min(ghidra_timeout_sec, _as_float(getattr(limits, "timeout_s", ghidra_timeout_sec), ghidra_timeout_sec))
+        mem_mb = min(mem_mb, _as_int(getattr(limits, "mem_mb", mem_mb), mem_mb))
+        max_output_bytes = min(max_output_bytes, _as_int(getattr(limits, "out_cap_bytes", max_output_bytes), max_output_bytes))
     if analysis_settings:
         timeout_sec = _as_float(analysis_settings.get("timeout_sec"), timeout_sec)
         ghidra_timeout_sec = _as_float(analysis_settings.get("ghidra_timeout_sec"), ghidra_timeout_sec)
@@ -284,6 +332,17 @@ def deep_re_environment_identity(
         mem_mb = _as_int(analysis_settings.get("mem_mb"), mem_mb)
         if post_script_sha256 is None:
             post_script_sha256 = analysis_settings.get("post_script_sha256")
+    if limits is not None:
+        # Re-apply caller caps after analysis_settings overrides.
+        timeout_sec = min(timeout_sec, _as_float(getattr(limits, "timeout_s", timeout_sec), timeout_sec))
+        ghidra_timeout_sec = min(ghidra_timeout_sec, _as_float(getattr(limits, "timeout_s", ghidra_timeout_sec), ghidra_timeout_sec))
+        mem_mb = min(mem_mb, _as_int(getattr(limits, "mem_mb", mem_mb), mem_mb))
+        max_output_bytes = min(max_output_bytes, _as_int(getattr(limits, "out_cap_bytes", max_output_bytes), max_output_bytes))
+        # Java per-function timeout is integer seconds; sub-second caller
+        # timeouts must not collapse to 0. Overall process timeouts remain
+        # caller-capped above; this only prevents a zero Java argument.
+        per_function_timeout_sec = max(1, int(min(per_function_timeout_sec, _as_float(getattr(limits, "timeout_s", per_function_timeout_sec), per_function_timeout_sec))))
+    per_function_timeout_sec = max(1, int(per_function_timeout_sec))
 
     if not deep_re:
         settings = normalize_analysis_settings(
@@ -316,8 +375,8 @@ def deep_re_environment_identity(
     else:
         selected = sorted({str(tool) for tool in selected_tools if str(tool)})
 
-    rizin_version = detect_rizin_version(rizin_exe) if "rizin" in selected else TOOL_NOT_APPLICABLE
-    ghidra_version = detect_ghidra_version(ghidra_exe) if "ghidra" in selected else TOOL_NOT_APPLICABLE
+    rizin_version = detect_rizin_version(rizin_exe, limits=limits) if "rizin" in selected else TOOL_NOT_APPLICABLE
+    ghidra_version = detect_ghidra_version(ghidra_exe, limits=limits) if "ghidra" in selected else TOOL_NOT_APPLICABLE
     effective_post_script = str(post_script_sha256) if post_script_sha256 else TOOL_UNAVAILABLE
     if "ghidra" not in selected:
         effective_post_script = TOOL_NOT_APPLICABLE

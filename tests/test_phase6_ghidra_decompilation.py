@@ -25,12 +25,12 @@ def _patch_versions(monkeypatch):
     monkeypatch.setattr(
         deep_re_cache,
         "detect_rizin_version",
-        lambda exe: "0.7.0" if exe else TOOL_UNAVAILABLE,
+        lambda exe, limits=None, **_kwargs: "0.7.0" if exe else TOOL_UNAVAILABLE,
     )
     monkeypatch.setattr(
         deep_re_cache,
         "detect_ghidra_version",
-        lambda exe: "11.2" if exe else TOOL_UNAVAILABLE,
+        lambda exe, limits=None, **_kwargs: "11.2" if exe else TOOL_UNAVAILABLE,
     )
 
 

@@ -937,10 +937,13 @@ def run_deep_re_preanalysis(
         if process_timeout_s is not None
         else DEEP_RE_GHIDRA_TIMEOUT_S
     )
-    per_function_timeout_s = int(
-        min(GHIDRA_DECOMPILE_PER_FUNCTION_TIMEOUT_S, process_timeout_s)
-        if process_timeout_s is not None
-        else GHIDRA_DECOMPILE_PER_FUNCTION_TIMEOUT_S
+    per_function_timeout_s = max(
+        1,
+        int(
+            min(GHIDRA_DECOMPILE_PER_FUNCTION_TIMEOUT_S, process_timeout_s)
+            if process_timeout_s is not None
+            else GHIDRA_DECOMPILE_PER_FUNCTION_TIMEOUT_S
+        ),
     )
 
     script_path = _ghidra_post_script_path()
@@ -957,6 +960,7 @@ def run_deep_re_preanalysis(
     )
     env_identity = deep_re_environment_identity(
         deep_re=True,
+        limits=limits,
         selected_tools=selected_tools,
         rizin_exe=rz_exe,
         ghidra_exe=gh_exe,

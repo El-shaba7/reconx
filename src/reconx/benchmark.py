@@ -21,6 +21,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import shutil
 import statistics
 import time
@@ -28,6 +29,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .agent_runtime import (
     AGENT_MODE_DETERMINISTIC,
@@ -103,8 +105,118 @@ def compute_split_hashes(splits_dir: str | Path, targets: list[str] | tuple[str,
     return out
 
 
+_REDACTED = "[REDACTED]"
+_SECRET_KEY_EXACT = {
+    "apikey",
+    "authorization",
+    "proxyauthorization",
+    "xapikey",
+    "xgoogapikey",
+    "cookie",
+    "setcookie",
+    "password",
+    "passwd",
+    "secret",
+    "clientsecret",
+    "accesstoken",
+    "refreshtoken",
+    "idtoken",
+    "authtoken",
+    "sessiontoken",
+    "token",
+    "credential",
+    "credentials",
+    "privatekey",
+    "sessionid",
+    "session",
+}
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s\"'<>\]\)]+", re.IGNORECASE)
+_BEARER_BASIC_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._\-+/=]+", re.IGNORECASE)
+_SECRET_KV_RE = re.compile(
+    r"([A-Za-z0-9_\-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|secret|credential|session[_-]?id)[A-Za-z0-9_\-]*\s*[:=]\s*)([^\s,;&\]\}]+)",
+    re.IGNORECASE,
+)
+
+
+def _normalized_secret_key(key: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(key).lower())
+
+
+def _is_secret_key(key: Any) -> bool:
+    normalized = _normalized_secret_key(key)
+    return bool(
+        normalized in _SECRET_KEY_EXACT
+        or normalized.endswith(("token", "apikey"))
+        or "password" in normalized
+        or "passwd" in normalized
+        or "secret" in normalized
+        or "credential" in normalized
+    )
+
+
+def _sanitize_url_text(value: str) -> str:
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return value
+    if not parts.netloc:
+        return value
+    hostport = parts.hostname or ""
+    if ":" in hostport and not hostport.startswith("["):
+        hostport = f"[{hostport}]"
+    if parts.port is not None:
+        hostport = f"{hostport}:{parts.port}"
+    netloc = f"{_REDACTED}:{_REDACTED}@{hostport}" if (parts.username or parts.password) else parts.netloc
+    query = urlencode(
+        [
+            (k, _REDACTED if _is_secret_key(k) else v)
+            for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        ],
+        doseq=True,
+    )
+    fragment = parts.fragment
+    if fragment:
+        frag_pairs = parse_qsl(fragment, keep_blank_values=True)
+        if frag_pairs:
+            fragment = urlencode(
+                [(k, _REDACTED if _is_secret_key(k) else v) for k, v in frag_pairs],
+                doseq=True,
+            )
+        elif _is_secret_key(fragment):
+            fragment = _REDACTED
+    return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
+
+
+def _sanitize_secret_string(value: str) -> str:
+    cleaned = _URL_IN_TEXT_RE.sub(lambda m: _sanitize_url_text(m.group(0)), value)
+    cleaned = _BEARER_BASIC_RE.sub(rf"\1 {_REDACTED}", cleaned)
+    cleaned = _SECRET_KV_RE.sub(rf"\1{_REDACTED}", cleaned)
+    return cleaned
+
+
+def _sanitize_metadata_value(value: Any, key: Any = None) -> Any:
+    if key is not None and _is_secret_key(key):
+        return _REDACTED
+    if isinstance(value, Mapping):
+        return {
+            str(k): _sanitize_metadata_value(v, k)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_metadata_value(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        items = [_sanitize_metadata_value(item) for item in value]
+        return sorted(items, key=lambda item: json.dumps(item, sort_keys=True, default=str))
+    if isinstance(value, str):
+        return _sanitize_secret_string(value)
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return _sanitize_secret_string(str(value))
+
+
 def _sanitize_backend_describe(data: Mapping[str, Any] | None) -> dict[str, Any]:
-    out = copy.deepcopy(dict(data or {}))
+    sanitized = _sanitize_metadata_value(dict(data or {}))
+    out = sanitized if isinstance(sanitized, dict) else {}
     for key in ("api_key", "key_source", "warning"):
         out.pop(key, None)
     if "pi_bin" in out:
@@ -170,11 +282,13 @@ def _default_analysis_tool_settings(cfg: ExperimentConfig, deep_re: bool) -> dic
         process_timeout_s = float(cfg.process.timeout_s)
         timeout_sec = min(DEEP_RE_TIMEOUT_S, process_timeout_s)
         ghidra_timeout_sec = min(DEEP_RE_GHIDRA_TIMEOUT_S, process_timeout_s)
-        per_function_timeout_sec = int(
-            min(GHIDRA_DECOMPILE_PER_FUNCTION_TIMEOUT_S, process_timeout_s)
+        per_function_timeout_sec = max(
+            1,
+            int(min(GHIDRA_DECOMPILE_PER_FUNCTION_TIMEOUT_S, process_timeout_s)),
         )
         env = deep_re_environment_identity(
             deep_re=True,
+            limits=cfg.process,
             selected_tools=selected,
             rizin_exe=rizin_exe,
             ghidra_exe=ghidra_exe,
@@ -408,6 +522,10 @@ def _validate_resume_configuration(
     for cond_name, _arm, _ctap in BENCHMARK_CONDITIONS:
         exp_cfg_path = root / cond_name / "experiment_config.json"
         if not exp_cfg_path.is_file():
+            diffs.append(
+                f"{cond_name}/experiment_config.json: <missing> != present; "
+                "required condition metadata must not be silently recreated on resume"
+            )
             continue
         checked.append(str(exp_cfg_path))
         exp_cfg = _load_json_object(exp_cfg_path)
@@ -419,13 +537,10 @@ def _validate_resume_configuration(
                 f"{cond_name}/experiment_config.json.config_fingerprint: "
                 f"{_short_repr(exp_cfg.get('config_fingerprint'))} != {_short_repr(current_fingerprint)}"
             )
-        if isinstance(exp_cfg.get("config_components"), Mapping):
-            _diff_component_values(
-                f"{cond_name}/experiment_config.json.config_components",
-                dict(exp_cfg["config_components"]),
-                dict(current_components),
-                diffs,
-            )
+        compare_components(
+            f"{cond_name}/experiment_config.json",
+            exp_cfg.get("config_components") if isinstance(exp_cfg.get("config_components"), Mapping) else None,
+        )
 
     cell_metas = _scan_cell_meta(root)
     for path, meta in cell_metas:
@@ -866,9 +981,11 @@ def run_full_benchmark(
 
         exp_cfg_path = cond_dir / "experiment_config.json"
         if not (resume and exp_cfg_path.is_file()):
+            cfg_payload = cfg_cond.to_dict(redact=True)
+            cfg_payload["backend"] = _sanitize_backend_describe(cfg_payload.get("backend") or {})
             exp_cfg_path.write_text(
                 json.dumps(
-                    {**cfg_cond.to_dict(redact=True), "provenance": provenance, "config_fingerprint": current_fingerprint, "config_components": components},
+                    {**cfg_payload, "provenance": provenance, "config_fingerprint": current_fingerprint, "config_components": components},
                     indent=2,
                     sort_keys=True,
                 ),
@@ -959,7 +1076,7 @@ def run_full_benchmark(
             "experiment_id": cfg_cond.experiment_id,
             "started_at": cond_started,
             "ended_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-            "backend": backend.describe(),
+            "backend": _sanitize_backend_describe(backend.describe()),
             "experimental": bool(backend.experimental),
             "n_runs": len(run_ids),
             "runs": run_ids,
@@ -1016,7 +1133,14 @@ def run_full_benchmark(
         )
 
     # Suite-level verification (independent audit across all 5 conditions)
-    suite_check = verify_benchmark_suite(benchmark_root, expected_cfg=cfg)
+    suite_check = verify_benchmark_suite(
+        benchmark_root,
+        expected_cfg=cfg,
+        expected_agent_mode=effective_agent_mode,
+        expected_deep_re=bool(deep_re),
+        expected_backend=backend_sample,
+        agent_budget_policy=AgentBudgetPolicy(),
+    )
 
     d1 = condition_summaries["arm_d_with_ctap"]
     d0 = condition_summaries["arm_d_without_ctap"]
@@ -1088,7 +1212,7 @@ def run_full_benchmark(
         "exploratory": True,
         "experimental": is_experimental,
         "evidence_tier": evidence_tier,
-        "backend": backend_sample.describe(),
+        "backend": _sanitize_backend_describe(backend_sample.describe()),
         "resume_stats": {
             "resume_enabled": bool(resume),
             "executed_cells": executed_cells,

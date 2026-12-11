@@ -223,3 +223,71 @@ def test_is_cache_hit_requires_exact_successful_entry():
         is False
     )
     assert is_cache_hit(None, expected_identity=factors, expected_sha=key) is False
+
+
+def test_version_probes_respect_strict_caller_limits(monkeypatch):
+    from reconx.config import ProcessLimits
+
+    calls: list[dict] = []
+
+    def fake_run(argv, stdin_bytes, **kwargs):
+        calls.append({"argv": list(argv), "kwargs": dict(kwargs)})
+        if "rizin" in str(argv[0]):
+            return _fake_obs(stdout=b"rizin 0.7.0\n")
+        return _fake_obs(stdout=b"Ghidra 11.4.2\n")
+
+    monkeypatch.setattr(deep_re_cache, "run_observed", fake_run)
+    limits = ProcessLimits(timeout_s=0.35, mem_mb=128, out_cap_bytes=2048)
+    assert detect_rizin_version("rizin", limits=limits) == "0.7.0"
+    assert detect_ghidra_version("/opt/ghidra/support/analyzeHeadless", limits=limits) == "11.4.2"
+
+    assert calls
+    for call in calls:
+        kwargs = call["kwargs"]
+        assert kwargs["timeout_s"] <= 0.35
+        assert kwargs["mem_mb"] <= 128
+        assert kwargs["out_cap_bytes"] <= 2048
+
+
+def test_environment_identity_caps_all_limits_and_per_function_timeout_never_zero(monkeypatch):
+    from reconx.config import ProcessLimits
+
+    calls: list[dict] = []
+
+    def fake_run(argv, stdin_bytes, **kwargs):
+        calls.append({"argv": list(argv), "kwargs": dict(kwargs)})
+        if "rizin" in str(argv[0]):
+            return _fake_obs(stdout=b"rizin 0.7.0\n")
+        return _fake_obs(stdout=b"Ghidra 11.4.2\n")
+
+    monkeypatch.setattr(deep_re_cache, "run_observed", fake_run)
+    limits = ProcessLimits(timeout_s=0.35, mem_mb=128, out_cap_bytes=2048)
+    result = deep_re_environment_identity(
+        deep_re=True,
+        limits=limits,
+        selected_tools=("ghidra", "rizin"),
+        rizin_exe="rizin",
+        ghidra_exe="/opt/ghidra/support/analyzeHeadless",
+        timeout_sec=99.0,
+        ghidra_timeout_sec=99.0,
+        per_function_timeout_sec=99,
+        max_functions=16,
+        max_output_bytes=999999,
+        mem_mb=9999,
+        post_script_sha256="script-sha",
+    )
+
+    settings = result["analysis_settings"]
+    assert settings["timeout_sec"] <= 0.35
+    assert settings["ghidra_timeout_sec"] <= 0.35
+    assert settings["per_function_timeout_sec"] == 1
+    assert settings["per_function_timeout_sec"] >= 1
+    assert settings["mem_mb"] <= 128
+    assert settings["max_output_bytes"] <= 2048
+
+    assert calls
+    for call in calls:
+        kwargs = call["kwargs"]
+        assert kwargs["timeout_s"] <= 0.35
+        assert kwargs["mem_mb"] <= 128
+        assert kwargs["out_cap_bytes"] <= 2048
