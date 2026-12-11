@@ -1396,8 +1396,9 @@ no env. `target_binaries`. `preregistration`: SHA-256 +
   `cache_sha256`, and matching `cache_schema_version`. Identity factors are
   `binary_sha256`, `rizin_version`, `ghidra_version`, `selected_tools`,
   `analysis_settings`, and `cache_schema_version`. Settings include `deep_re`,
-  `timeout_sec`, `ghidra_timeout_sec`, `max_functions`, `max_output_bytes`,
-  `mem_mb`, and `post_script_sha256`; any material change invalidates cache.
+  `timeout_sec`, `ghidra_timeout_sec`, `per_function_timeout_sec`,
+  `max_functions`, `max_output_bytes`, `mem_mb`, and `post_script_sha256`;
+  any material change invalidates cache.
   Versions are sanitized; `unavailable` is not `not_applicable`.
 - `verify_benchmark_suite(benchmark_dir)`: validates every condition passes
   `verify_artifacts()` with 0 errors, matched budgets and splits, 0

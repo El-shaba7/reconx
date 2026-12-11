@@ -662,7 +662,7 @@ def inspect_disassembly(
         obs_rz = run_observed(
             [rizin_exe, "-2", "-q", "-c", "aaa; aflj", str(resolved)],
             b"",
-            timeout_s=min(DEEP_RE_TIMEOUT_S, max(timeout_s, DEEP_RE_TIMEOUT_S)),
+            timeout_s=min(DEEP_RE_TIMEOUT_S, timeout_s),
             mem_mb=mem_mb,
             out_cap_bytes=out_cap,
             env=BASE_ENV,
@@ -924,8 +924,24 @@ def run_deep_re_preanalysis(
         if limits is not None
         else DISASM_OUT_CAP
     )
-    gh_max_output_bytes = min(GHIDRA_DECOMPILE_MAX_OUTPUT_BYTES, out_cap) if out_cap else GHIDRA_DECOMPILE_MAX_OUTPUT_BYTES
-    effective_mem_mb = max(mem_mb, 512) if gh_exe else mem_mb
+    gh_max_output_bytes = min(GHIDRA_DECOMPILE_MAX_OUTPUT_BYTES, out_cap)
+    effective_mem_mb = mem_mb
+    process_timeout_s = float(limits.timeout_s) if limits is not None else None
+    rizin_timeout_s = (
+        min(DEEP_RE_TIMEOUT_S, process_timeout_s)
+        if process_timeout_s is not None
+        else DEEP_RE_TIMEOUT_S
+    )
+    ghidra_timeout_s = (
+        min(DEEP_RE_GHIDRA_TIMEOUT_S, process_timeout_s)
+        if process_timeout_s is not None
+        else DEEP_RE_GHIDRA_TIMEOUT_S
+    )
+    per_function_timeout_s = int(
+        min(GHIDRA_DECOMPILE_PER_FUNCTION_TIMEOUT_S, process_timeout_s)
+        if process_timeout_s is not None
+        else GHIDRA_DECOMPILE_PER_FUNCTION_TIMEOUT_S
+    )
 
     script_path = _ghidra_post_script_path()
     script_exists = script_path.is_file()
@@ -944,8 +960,9 @@ def run_deep_re_preanalysis(
         selected_tools=selected_tools,
         rizin_exe=rz_exe,
         ghidra_exe=gh_exe,
-        timeout_sec=DEEP_RE_TIMEOUT_S,
-        ghidra_timeout_sec=DEEP_RE_GHIDRA_TIMEOUT_S,
+        timeout_sec=rizin_timeout_s,
+        ghidra_timeout_sec=ghidra_timeout_s,
+        per_function_timeout_sec=per_function_timeout_s,
         max_functions=GHIDRA_DECOMPILE_MAX_FUNCTIONS,
         max_output_bytes=gh_max_output_bytes,
         mem_mb=effective_mem_mb,
@@ -1000,7 +1017,7 @@ def run_deep_re_preanalysis(
             obs_rz = run_observed(
                 [str(rz_exe), "-2", "-q", "-c", "aaa; aflj", str(resolved)],
                 b"",
-                timeout_s=DEEP_RE_TIMEOUT_S,
+                timeout_s=rizin_timeout_s,
                 mem_mb=mem_mb,
                 out_cap_bytes=out_cap,
                 env=BASE_ENV,
@@ -1080,7 +1097,7 @@ def run_deep_re_preanalysis(
                 str(out_json),
                 str(GHIDRA_DECOMPILE_MAX_FUNCTIONS),
                 str(gh_max_output_bytes),
-                str(int(GHIDRA_DECOMPILE_PER_FUNCTION_TIMEOUT_S)),
+                str(per_function_timeout_s),
                 "-scriptPath",
                 str(script_path.parent),
                 "-deleteProject",
@@ -1091,8 +1108,8 @@ def run_deep_re_preanalysis(
                     obs_gh = run_observed(
                         argv,
                         b"",
-                        timeout_s=DEEP_RE_GHIDRA_TIMEOUT_S,
-                        mem_mb=max(mem_mb, 512),
+                        timeout_s=ghidra_timeout_s,
+                        mem_mb=mem_mb,
                         out_cap_bytes=out_cap,
                         env=BASE_ENV,
                     )

@@ -178,10 +178,10 @@ public class ExportDecompiledFunctions extends GhidraScript {
             maxFunctions = 0;
         }
         if (maxOutputBytes < 1) {
-            maxOutputBytes = 1;
+            throw new IllegalArgumentException("maxOutputBytes must be at least 1");
         }
         if (perFunctionTimeoutSec < 1) {
-            perFunctionTimeoutSec = 1;
+            throw new IllegalArgumentException("perFunctionTimeoutSec must be at least 1");
         }
 
         String programName = currentProgram == null ? "" : basename(currentProgram.getName());

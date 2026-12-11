@@ -66,6 +66,7 @@ def test_same_identity_inputs_produce_same_key_and_selected_tools_are_sorted():
         {"selected_tools": ("ghidra",)},
         {"analysis_settings": {"timeout_sec": 16.0}},
         {"analysis_settings": {"ghidra_timeout_sec": 61.0}},
+        {"analysis_settings": {"per_function_timeout_sec": 16}},
         {"analysis_settings": {"max_functions": 33}},
         {"analysis_settings": {"max_output_bytes": 65537}},
         {"analysis_settings": {"mem_mb": 257}},

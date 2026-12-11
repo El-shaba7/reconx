@@ -445,8 +445,9 @@ for multi-agent coordination research:
 * **Phase 6 `deep-re-cache-v2` + Ghidra provenance:** Cache key SHA-256 uses
   six factors: `binary_sha256`, `rizin_version`, `ghidra_version`,
   `selected_tools`, `analysis_settings`, `cache_schema_version`.
-  `analysis_settings` includes `deep_re`, timeouts, `max_functions`,
-  `max_output_bytes`, `mem_mb`, `post_script_sha256`; version changes,
+  `analysis_settings` includes `deep_re`, timeouts incl.
+  `per_function_timeout_sec`, `max_functions`, `max_output_bytes`, `mem_mb`,
+  `post_script_sha256`; version changes,
   selected-tool changes, script changes, or any setting change invalidate cache.
   `unavailable` differs from `not_applicable`. Only `cache_ok`, exact-identity
   entries are read; failed, incomplete, malformed, empty, partial, truncated,

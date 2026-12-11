@@ -206,6 +206,7 @@ def normalize_analysis_settings(settings: Mapping[str, Any] | None = None) -> di
         "deep_re": bool(source.get("deep_re", True)),
         "timeout_sec": _as_float(source.get("timeout_sec"), 15.0),
         "ghidra_timeout_sec": _as_float(source.get("ghidra_timeout_sec"), 60.0),
+        "per_function_timeout_sec": _as_int(source.get("per_function_timeout_sec"), 15),
         "max_functions": _as_int(source.get("max_functions"), 32),
         "max_output_bytes": _as_int(source.get("max_output_bytes"), 65536),
         "mem_mb": _as_int(source.get("mem_mb"), 256),
@@ -257,6 +258,7 @@ def deep_re_environment_identity(
     ghidra_exe: str | Path | None = None,
     timeout_sec: float = 15.0,
     ghidra_timeout_sec: float = 60.0,
+    per_function_timeout_sec: int = 15,
     max_functions: int = 32,
     max_output_bytes: int = 65536,
     mem_mb: int = 256,
@@ -276,6 +278,7 @@ def deep_re_environment_identity(
     if analysis_settings:
         timeout_sec = _as_float(analysis_settings.get("timeout_sec"), timeout_sec)
         ghidra_timeout_sec = _as_float(analysis_settings.get("ghidra_timeout_sec"), ghidra_timeout_sec)
+        per_function_timeout_sec = _as_int(analysis_settings.get("per_function_timeout_sec"), per_function_timeout_sec)
         max_functions = _as_int(analysis_settings.get("max_functions"), max_functions)
         max_output_bytes = _as_int(analysis_settings.get("max_output_bytes"), max_output_bytes)
         mem_mb = _as_int(analysis_settings.get("mem_mb"), mem_mb)
@@ -288,6 +291,7 @@ def deep_re_environment_identity(
                 "deep_re": False,
                 "timeout_sec": timeout_sec,
                 "ghidra_timeout_sec": ghidra_timeout_sec,
+                "per_function_timeout_sec": per_function_timeout_sec,
                 "max_functions": max_functions,
                 "max_output_bytes": max_output_bytes,
                 "mem_mb": mem_mb,
@@ -323,6 +327,7 @@ def deep_re_environment_identity(
             "deep_re": True,
             "timeout_sec": timeout_sec,
             "ghidra_timeout_sec": ghidra_timeout_sec,
+            "per_function_timeout_sec": per_function_timeout_sec,
             "max_functions": max_functions,
             "max_output_bytes": max_output_bytes,
             "mem_mb": mem_mb,

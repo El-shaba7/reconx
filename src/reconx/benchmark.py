@@ -145,6 +145,7 @@ def _default_analysis_tool_settings(cfg: ExperimentConfig, deep_re: bool) -> dic
             EXTERNAL_MEM_MB,
             GHIDRA_DECOMPILE_MAX_FUNCTIONS,
             GHIDRA_DECOMPILE_MAX_OUTPUT_BYTES,
+            GHIDRA_DECOMPILE_PER_FUNCTION_TIMEOUT_S,
             _resolve_re_tool_paths,
         )
 
@@ -163,20 +164,23 @@ def _default_analysis_tool_settings(cfg: ExperimentConfig, deep_re: bool) -> dic
             else "unavailable"
         )
         out_cap = min(DISASM_OUT_CAP, cfg.process.out_cap_bytes)
-        gh_max_output_bytes = (
-            min(GHIDRA_DECOMPILE_MAX_OUTPUT_BYTES, out_cap)
-            if out_cap
-            else GHIDRA_DECOMPILE_MAX_OUTPUT_BYTES
-        )
+        gh_max_output_bytes = min(GHIDRA_DECOMPILE_MAX_OUTPUT_BYTES, out_cap)
         mem_mb = min(EXTERNAL_MEM_MB, cfg.process.mem_mb)
-        effective_mem_mb = max(mem_mb, 512) if ghidra_exe else mem_mb
+        effective_mem_mb = mem_mb
+        process_timeout_s = float(cfg.process.timeout_s)
+        timeout_sec = min(DEEP_RE_TIMEOUT_S, process_timeout_s)
+        ghidra_timeout_sec = min(DEEP_RE_GHIDRA_TIMEOUT_S, process_timeout_s)
+        per_function_timeout_sec = int(
+            min(GHIDRA_DECOMPILE_PER_FUNCTION_TIMEOUT_S, process_timeout_s)
+        )
         env = deep_re_environment_identity(
             deep_re=True,
             selected_tools=selected,
             rizin_exe=rizin_exe,
             ghidra_exe=ghidra_exe,
-            timeout_sec=DEEP_RE_TIMEOUT_S,
-            ghidra_timeout_sec=DEEP_RE_GHIDRA_TIMEOUT_S,
+            timeout_sec=timeout_sec,
+            ghidra_timeout_sec=ghidra_timeout_sec,
+            per_function_timeout_sec=per_function_timeout_sec,
             max_functions=GHIDRA_DECOMPILE_MAX_FUNCTIONS,
             max_output_bytes=gh_max_output_bytes,
             mem_mb=effective_mem_mb,

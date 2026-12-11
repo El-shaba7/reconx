@@ -15,6 +15,7 @@ import pytest
 
 import reconx.tool_agents as ta
 from reconx import deep_re_cache
+from reconx.config import ProcessLimits
 from reconx.deep_re_cache import TOOL_UNAVAILABLE
 from reconx.observe import Observation
 from reconx.tool_agents import run_deep_re_preanalysis
@@ -302,3 +303,87 @@ def test_changed_ghidra_script_invalidates_deep_re_cache(tmp_path, monkeypatch, 
     assert second["cache_identity"] != first["cache_identity"]
     assert second["analysis_settings"]["post_script_sha256"] != first["analysis_settings"]["post_script_sha256"]
     assert len(calls) > calls_after_first
+
+def test_process_limits_are_respected_and_never_silently_increased(tmp_path, monkeypatch, built_targets):
+    bin_path = built_targets["pktdec"]["path"]
+    cache_dir = tmp_path / "cache"
+    _install_fake(monkeypatch, tmp_path, mode="valid")
+
+    inner_fake = ta.run_observed
+    observed_calls: list[tuple[list[str], dict]] = []
+
+    def capture(argv, stdin_bytes, **kwargs):
+        observed_calls.append((list(argv), dict(kwargs)))
+        return inner_fake(argv, stdin_bytes, **kwargs)
+
+    monkeypatch.setattr(ta, "run_observed", capture)
+    monkeypatch.setattr(
+        ta,
+        "_resolve_re_tool_paths",
+        lambda: {
+            "objdump": (None, "missing"),
+            "rizin": (None, "missing"),
+            "ghidra": ("/opt/ghidra/analyzeHeadless", "PATH"),
+        },
+    )
+
+    result = run_deep_re_preanalysis(
+        bin_path,
+        cache_dir=cache_dir,
+        evidence_id="r#process-limits",
+        limits=ProcessLimits(timeout_s=1.25, mem_mb=128, out_cap_bytes=4096),
+    )
+    assert result["ok"] is True
+
+    ghidra_calls = [
+        (argv, kwargs)
+        for argv, kwargs in observed_calls
+        if argv and "analyzeHeadless" in str(argv[0])
+    ]
+    assert len(ghidra_calls) == 1
+    argv, kwargs = ghidra_calls[0]
+
+    assert kwargs["timeout_s"] == 1.25
+    assert kwargs["timeout_s"] <= 1.25
+    assert kwargs["mem_mb"] == 128
+    assert kwargs["mem_mb"] <= 128
+    assert kwargs["mem_mb"] != 512
+    assert kwargs["out_cap_bytes"] == 4096
+    assert kwargs["out_cap_bytes"] <= 4096
+
+    post_script_idx = argv.index("-postScript")
+    max_functions = int(argv[post_script_idx + 3])
+    max_output_bytes = int(argv[post_script_idx + 4])
+    per_function_timeout = int(argv[post_script_idx + 5])
+    assert max_functions <= 16
+    assert max_output_bytes == 4096
+    assert max_output_bytes <= 4096
+    assert per_function_timeout == 1
+    assert per_function_timeout <= 1.25
+
+def test_inspect_disassembly_uses_caller_timeout_and_memory_limits(tmp_path, monkeypatch, built_targets):
+    captured: list[dict] = []
+
+    def fake(argv, stdin_bytes, **kwargs):
+        captured.append(dict(kwargs))
+        return Observation(stdout=b"[]\n" if any("rizin" in str(a) for a in argv[:1]) else b"", stderr=b"", exit_code=0)
+
+    monkeypatch.setattr(ta, "run_observed", fake)
+    monkeypatch.setattr(
+        ta,
+        "_resolve_re_tool_paths",
+        lambda: {"objdump": (None, "missing"), "rizin": ("/usr/bin/rizin", "PATH"), "ghidra": (None, "missing")},
+    )
+    result = ta.inspect_disassembly(
+        built_targets["pktdec"]["path"],
+        evidence_id="r#disasm-limits",
+        limits=ProcessLimits(timeout_s=0.35, mem_mb=128, out_cap_bytes=4096),
+    )
+    assert result["available"] is True
+    assert captured
+    for kwargs in captured:
+        assert kwargs["timeout_s"] <= 0.35
+        assert kwargs["timeout_s"] == 0.35
+        assert kwargs["mem_mb"] == 128
+        assert kwargs["mem_mb"] <= 128
+        assert kwargs["out_cap_bytes"] == 4096
