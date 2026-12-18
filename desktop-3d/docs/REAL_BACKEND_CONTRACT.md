@@ -2,8 +2,8 @@
 
 **Date**: 2026-12-18  
 **Sources Audited**:
-- Primary repo (`feature/desktop-3d-arena`): `/home/grothyous/reconx-pr9/src/reconx/`
-- Arena server package (`phase-6-empirical-benchmark-deep-re`, live at `127.0.0.1:8765`): `/home/grothyous/reconx/reconx_arena/`
+- Core ReconX (`feature/desktop-3d-arena`): `src/reconx/`
+- Arena server package (`reconx_arena/`): `reconx_arena/`
 
 ---
 

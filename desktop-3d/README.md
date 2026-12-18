@@ -21,9 +21,9 @@ Interactive Electron + React + Three.js desktop visualizer and control surface f
 ### HUD & Controls (`src/ui/`)
 - **`TopBar.tsx`:** Backend health indicator (`Connected` / `SSE Live`), target selector (`pktdec`, `binint`, `rld`, `cksum`, `kvparse`), backend mode (`Real LLM (config)` vs `Mock (safe)`), `Launch` button, run selector, and JSONL export.
 - **`LeftCommsPanel.tsx`:** Live `fipa-acl.log` stream projected from backend events.
-- **`SidePanel.tsx`:** `ACL`, `Agents`, and `Evidence` tabs with performative filters (`CFP`, `PROPOSE`, `ACCEPT`, `REJECT`, `INFORM`, `FAIL`).
+- **`SidePanel.tsx`:** Dynamic participant discovery via `/api/participants` (with `ARENA_4_ROSTER` offline fallback), `ACL`, `Agents`, and `Evidence` tabs with performative filters.
 - **`BottomDock.tsx`:** Timeline scrubber, play/pause, step controls, and playback speed (`0.5x`–`4x`).
-- **`RunSummaryCard.tsx`:** Run status, compile state, rounds, counterexamples, explicit `Evaluate` trigger (held-out scoring), and `View Code` trigger.
+- **`RunSummaryCard.tsx`:** Run status, requested vs. actual model attribution, compile state, rounds, counterexamples, explicit `Evaluate` trigger, and `View Code` trigger.
 - **`OutputModal.tsx`:** Candidate C source viewer (`round0_initial.c`, `round1_patched.c`, etc.), diagnostics, and SHA-256 metadata.
 
 ### 3D Robotics Lab (`src/scene/`)

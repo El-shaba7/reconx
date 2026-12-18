@@ -1,7 +1,7 @@
 # ReconX 3D Arena — Integration Baseline (Phase 1)
 
 **Date**: 2026-12-18  
-**Worktree**: `/home/grothyous/reconx-pr9`  
+**Worktree**: `<repo-root>`  
 **Primary Repository**: `https://github.com/YMA0G0/reconx`
 
 ---
@@ -58,10 +58,10 @@
 
 ## 4. Current Backend Integration Path & Gap Analysis
 
-- **In PR #9 (`feature/desktop-3d-arena` at `/home/grothyous/reconx-pr9`)**:
+- **In PR #9 (`feature/desktop-3d-arena` at `<repo-root>`)**:
   - `src/reconx/` contains the synchronous CLI & experiment engine (`__main__.py`, `runner.py`, `arms.py`, `backend.py`, `evaluate.py`, `targets.py`, `observe.py`, `candidate.py`, `diff.py`). **VERIFIED**
   - `reconx_arena/` **does NOT exist** on branch `feature/desktop-3d-arena`, and `src/reconx/runner.py` / `arms.py` on this branch lack `event_sink_factory`. **VERIFIED** (`NOT IMPLEMENTED` on PR #9 branch)
-- **In Local Sibling Worktree (`/home/grothyous/reconx`, branch `phase-6-empirical-benchmark-deep-re`)**:
+- **In Local Sibling Worktree (`<sibling-worktree>`, branch `phase-6-empirical-benchmark-deep-re`)**:
   - `reconx_arena/` **does exist** (commit `11df985`) and an instance is actively running on `http://127.0.0.1:8765` (`python -m reconx_arena serve --host 127.0.0.1 --port 8765 --runs-root /tmp/arena_runs --registry-dir /tmp/arena_registry --config config/smoke.json`). **VERIFIED**
 
 ### Known Integration Gaps
