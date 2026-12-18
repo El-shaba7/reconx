@@ -2,12 +2,12 @@
 
 ## Summary
 - **Branch**: `feature/desktop-3d-arena` (PR #9 in `YMA0G0/reconx`)
-- **Worktree**: `/home/grothyous/reconx-pr9`
+- **Branch**: `feature/desktop-3d-arena` (PR #9 in `YMA0G0/reconx`)
 - **Status**: Existing 3D Arena UI preserved; `ReconXBackend` adapter (`src/api/backendAdapter.ts`), timeout/error handling (`src/api/arenaClient.ts`), SSE deduplication (`src/api/sseClient.ts`), pacer-drain synchronization & `run.finished` failure handling (`src/state/useArenaStore.ts`), `RunSummaryCard` / `LeftCommsPanel` / `OutputModal` fixes, Electron `main.ts` / `preload.ts` env & path resolution, and unit tests (`tests/adapter.test.ts`) are implemented and verified.
 
 ## Quick Verification Commands
 ```bash
-cd /home/grothyous/reconx-pr9/desktop-3d
+cd desktop-3d
 npm test        # 7/7 unit tests pass
 npm run build   # tsc (electron + renderer) + vite build
 ```
