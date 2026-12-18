@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,7 @@ def make_backend(cfg: ExperimentConfig) -> BackendBase:
         return PiBackend(
             model=b.model, thinking=None,  # defaults to xhigh in PiBackend
             timeout_s=b.timeout_s,
+            max_tokens=b.max_tokens,
         )
     if b.kind == "gemini":
         return GeminiBackend(
@@ -119,6 +121,7 @@ def run_experiment(
     agent_mode: str = "deterministic",
     deep_re: bool = False,
     deep_re_cache_dir: Path | None = None,
+    event_sink_factory: Callable[[RunContext], Any] | None = None,
 ) -> dict[str, Any]:
     """Execute the full experiment matrix under fixed budgets."""
     runs_root = Path(runs_root or RUNS_ROOT) / cfg.experiment_id
@@ -169,6 +172,8 @@ def run_experiment(
                         deep_re=deep_re,
                         deep_re_cache_dir=deep_re_cache_dir,
                     )
+                    if event_sink_factory is not None:
+                        ctx.event_sink = event_sink_factory(ctx)
                     if progress:
                         print(f"[run] {run_id} ...", flush=True)
                     res = run_arm(ctx)

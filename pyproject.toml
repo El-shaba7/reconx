@@ -10,7 +10,8 @@ requires-python = ">=3.11"
 dependencies = ["requests"]
 
 [tool.setuptools.packages.find]
-where = ["src"]
+where = [".", "src"]
+include = ["reconx", "reconx.*", "reconx_arena", "reconx_arena.*"]
 
 [tool.setuptools.package-data]
 reconx = ["ghidra_scripts/*.java"]

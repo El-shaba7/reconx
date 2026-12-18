@@ -249,6 +249,24 @@ class RunContext:
     obs_seq: int = 0
     wall_start: float = field(default_factory=time.time)
     notes: list[str] = field(default_factory=list)
+    # ---- optional ReconX Arena event journal (Phase 2) -------------------
+    # A write-only sink. When None (the default, and every existing caller),
+    # no event code runs and behavior is byte-for-byte unchanged.
+    event_sink: Any = None
+    last_candidate_event_id: str | None = None
+
+    def emit_event(self, event_type: str, payload: dict | None = None,
+                   *, round: int | None = None,
+                   parent_event_id: str | None = None) -> str | None:
+        """Emit one structured event; never raises into the experiment."""
+        sink = self.event_sink
+        if sink is None:
+            return None
+        try:
+            return sink.emit(event_type, payload or {}, round=round,
+                             parent_event_id=parent_event_id)
+        except Exception:  # noqa: BLE001 - observability must not alter a run
+            return None
 
     @property
     def budgets(self):
@@ -322,7 +340,35 @@ def _model_call(ctx: RunContext, role: str, msgs: list[dict[str, str]],
         raise BudgetExhausted("wall-clock budget exhausted")
     seq = ctx.model_calls + 1
     seed = ctx.seed + seq
-    resp = ctx.backend.chat(msgs, role=role, seed=seed)
+    requested_id = ctx.emit_event(
+        "model.call.requested",
+        {"role": role, "call_seq": seq, "round": rnd, "model": ctx.backend.model_id,
+         "message_count": len(msgs),
+         "prompt_chars": sum(len(str(m.get("content", ""))) for m in msgs),
+         "extra": extra},
+        round=rnd,
+    )
+    try:
+        resp = ctx.backend.chat(msgs, role=role, seed=seed)
+    except Exception as exc:  # preserve the original exception path
+        ctx.emit_event(
+            "model.call.failed",
+            {"role": role, "call_seq": seq, "round": rnd,
+             "error": f"{type(exc).__name__}: {exc}"},
+            round=rnd, parent_event_id=requested_id,
+        )
+        raise
+    ctx.emit_event(
+        "model.call.completed",
+        {"role": role, "call_seq": seq, "round": rnd, "ok": bool(resp.ok),
+         "model": resp.model, "finish_reason": resp.finish_reason,
+         "latency_ms": resp.latency_ms, "http_attempts": resp.http_attempts,
+         "usage_available": resp.usage_available,
+         "prompt_tokens": resp.prompt_tokens,
+         "completion_tokens": resp.completion_tokens,
+         "response_chars": len(resp.text or ""), "error": resp.error},
+        round=rnd, parent_event_id=requested_id,
+    )
     ctx.model_calls += 1
     ctx.http_attempts += resp.http_attempts
     if resp.usage_available:
@@ -360,9 +406,17 @@ def _model_call(ctx: RunContext, role: str, msgs: list[dict[str, str]],
 
 def _save_candidate_source(ctx: RunContext, source: str, rnd: int, tag: str) -> None:
     ctx.candidates_dir.mkdir(parents=True, exist_ok=True)
-    (ctx.candidates_dir / f"round{rnd}_{tag}.c").write_text(source, encoding="utf-8")
-    ctx.saved_sources.append({"round": rnd, "tag": tag,
-                              "path": f"candidates/round{rnd}_{tag}.c"})
+    path = ctx.candidates_dir / f"round{rnd}_{tag}.c"
+    path.write_text(source, encoding="utf-8")
+    rel = f"candidates/round{rnd}_{tag}.c"
+    ctx.saved_sources.append({"round": rnd, "tag": tag, "path": rel})
+    ctx.last_candidate_event_id = ctx.emit_event(
+        "candidate.saved",
+        {"round": rnd, "tag": tag, "path": rel,
+         "sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+         "chars": len(source)},
+        round=rnd,
+    )
     # a freshly saved source is not yet known to compile; _build_candidate
     # promotes this to True only if the round's candidate really compiled
     ctx.round_compiles[rnd] = False
@@ -1147,6 +1201,15 @@ def _build_candidate(ctx: RunContext, source: str | None, rnd: int,
         if cand.infra_error:
             raise RuntimeError(cand.compile_stderr)
         ctx.compile_attempts += 1
+        ctx.emit_event(
+            "candidate.compiled",
+            {"round": rnd, "attempt": attempt + 1, "ok": bool(cand.ok),
+             "compiler_exit": cand.compiler_exit,
+             "infra_error": bool(cand.infra_error),
+             "failure_kind": cand.failure_kind,
+             "stderr": (cand.compile_stderr or "")[:1000]},
+            round=rnd, parent_event_id=ctx.last_candidate_event_id,
+        )
         if cand.ok:
             return cand, None
         ctx.compile_failures += 1
@@ -1200,6 +1263,13 @@ def _record_counterexamples(ctx: RunContext, cexps: list[Counterexample],
                 cex_id=cx.cex_id,
             )
             _save_counterexample(ctx, cx)
+            ctx.emit_event(
+                "counterexample.recorded",
+                {"cex_id": cx.cex_id, "round": rnd,
+                 "input_hex": cx.input.hex(), "fields": list(cx.fields),
+                 "recurring": bool(cx.recurring)},
+                round=rnd,
+            )
         cx.round = rnd
         out.append(cx)
     return out
@@ -1323,6 +1393,12 @@ def _disclose(ctx: RunContext, cx: Counterexample, rnd: int,
         obs_recorded.add(cx.cex_id)
     else:
         cx.obs_id = f"{cx.cex_id}#oracle"
+    ctx.emit_event(
+        "counterexample.disclosed",
+        {"cex_id": cx.cex_id, "round": rnd, "input_hex": cx.input.hex(),
+         "fields": list(cx.fields), "obs_id": cx.obs_id},
+        round=rnd,
+    )
 
 
 def _guard_tool_analyst_prompt(
@@ -2516,6 +2592,18 @@ def run_arm(ctx: RunContext) -> dict[str, Any]:
         prompt_version=PROMPT_VERSION, config=ctx.config.to_dict(),
         experimental=ctx.backend.experimental,
     )
+    ctx.emit_event(
+        "run.started",
+        {"target": ctx.target_id, "arm": ctx.arm, "rep": ctx.rep,
+         "model": ctx.backend.model_id,
+         "experimental": bool(ctx.backend.experimental),
+         "seed": ctx.seed, "rounds_max": ctx.budgets.rounds_max,
+         "model_calls_max": ctx.budgets.model_calls_max_per_run,
+         "oracle_exec_max": ctx.budgets.oracle_exec_max_per_run,
+         "candidate_exec_max": ctx.budgets.candidate_exec_max_per_run,
+         "n_initial": len(ctx.initial),
+         "n_refinement": len(ctx.refinement)},
+    )
 
     try:
         # ---- 1. initial oracle observations (shared corpus) -------------
@@ -2530,6 +2618,12 @@ def run_arm(ctx: RunContext) -> dict[str, Any]:
                 test_set="initial", round_no=0, seq=i,
             )
             initial_rows.append(_obs_row(obs_id, obs, inp))
+        ctx.emit_event(
+            "oracle.initial_observations",
+            {"count": len(initial_rows),
+             "obs_ids": [row["obs_id"] for row in initial_rows]},
+            round=0,
+        )
 
         if ctx.arm == "D":
             rounds_used, candidate, final_mismatch_ids = _run_arm_d(
@@ -2585,11 +2679,28 @@ def run_arm(ctx: RunContext) -> dict[str, Any]:
             # ---- 3. differential test on the refinement pool ----------------
             disclosed_cexps: list[Counterexample] = []
 
-            def run_diff() -> list[Counterexample]:
+            def run_diff(round_no: int = 0,
+                         phase: str = "initial") -> list[Counterexample]:
                 if candidate is None or candidate.broken:
+                    ctx.emit_event(
+                        "differential_test.completed",
+                        {"round": round_no, "phase": phase, "executed": False,
+                         "reason": "candidate_broken_or_absent",
+                         "inputs": 0, "counterexamples": 0,
+                         "oracle_execs": 0, "candidate_execs": 0},
+                        round=round_no,
+                    )
                     return []
                 if not ctx.oracle_budget_left() or not ctx.cand_budget_left():
                     ctx.notes.append("execution budget exhausted; diff skipped")
+                    ctx.emit_event(
+                        "differential_test.completed",
+                        {"round": round_no, "phase": phase, "executed": False,
+                         "reason": "execution_budget_exhausted",
+                         "inputs": 0, "counterexamples": 0,
+                         "oracle_execs": 0, "candidate_execs": 0},
+                        round=round_no,
+                    )
                     return []
                 cexps, _oracle_execs, c_execs = diff_test(
                     ctx.oracle, candidate, ctx.refinement,
@@ -2597,9 +2708,18 @@ def run_arm(ctx: RunContext) -> dict[str, Any]:
                     out_cap=ctx.limits.out_cap_bytes,
                     oracle_cache=ctx.oracle_cache)
                 ctx.cand_execs += c_execs
+                ctx.emit_event(
+                    "differential_test.completed",
+                    {"round": round_no, "phase": phase, "executed": True,
+                     "inputs": len(ctx.refinement),
+                     "counterexamples": len(cexps),
+                     "oracle_execs": _oracle_execs,
+                     "candidate_execs": c_execs},
+                    round=round_no,
+                )
                 return cexps
 
-            pool = run_diff()
+            pool = run_diff(0, "initial")
             if candidate is not None and not candidate.broken:
                 final_mismatch_ids = {c.input for c in pool}
             else:
@@ -2623,7 +2743,7 @@ def run_arm(ctx: RunContext) -> dict[str, Any]:
                         break
                     # re-evaluate the current candidate over the refinement pool
                     if candidate is not None and not candidate.broken:
-                        pool = run_diff()
+                        pool = run_diff(rnd, "refinement")
                         final_mismatch_ids = {c.input for c in pool}
                         # recurrence tracking for already-disclosed mismatches
                         for cx in pool:
@@ -2639,6 +2759,14 @@ def run_arm(ctx: RunContext) -> dict[str, Any]:
                                           ctx.budgets.counterexamples_per_round)
                     has_compile_error = candidate is None or candidate.broken
                     if not selected and not has_compile_error:
+                        ctx.emit_event(
+                            "refinement.round.completed",
+                            {"round": rnd, "reason": "converged",
+                             "selected_counterexamples": 0,
+                             "candidate_compiles": bool(candidate and candidate.ok),
+                             "aborted": False},
+                            round=rnd,
+                        )
                         break  # converged: no new counterexamples
                     rounds_used = rnd
                     if selected:
@@ -2649,13 +2777,38 @@ def run_arm(ctx: RunContext) -> dict[str, Any]:
                     if not ctx.calls_left() or not ctx.time_left():
                         ctx.notes.append("budget exhausted before refinement call")
                         status = RESULT_BUDGET
+                        ctx.emit_event(
+                            "refinement.round.completed",
+                            {"round": rnd, "reason": "budget_exhausted_before_call",
+                             "selected_counterexamples": len(selected),
+                             "candidate_compiles": bool(candidate and candidate.ok),
+                             "aborted": True},
+                            round=rnd,
+                        )
                         break
+
+                    ctx.emit_event(
+                        "refinement.round.started",
+                        {"round": rnd,
+                         "selected_counterexamples": len(selected),
+                         "has_compile_error": has_compile_error,
+                         "candidate_compiles": bool(candidate and candidate.ok)},
+                        round=rnd,
+                    )
 
                     # ---- feedback to the model, per arm ----------------------
                     if ctx.arm == "B":
                         candidate, compile_error, abort = _b_refinement_exchange(
                             ctx, rnd, selected, source, candidate, compile_error,
                             has_compile_error)
+                        ctx.emit_event(
+                            "refinement.round.completed",
+                            {"round": rnd, "reason": "exchange",
+                             "selected_counterexamples": len(selected),
+                             "candidate_compiles": bool(candidate and candidate.ok),
+                             "aborted": abort is not None},
+                            round=rnd,
+                        )
                         if abort is not None:
                             if abort.note:
                                 ctx.notes.append(abort.note)
@@ -2669,6 +2822,14 @@ def run_arm(ctx: RunContext) -> dict[str, Any]:
                                 ctx, rnd, initial_rows, disclosed_cexps, selected,
                                 spec, source, candidate, compile_error,
                                 has_compile_error)
+                        ctx.emit_event(
+                            "refinement.round.completed",
+                            {"round": rnd, "reason": "exchange",
+                             "selected_counterexamples": len(selected),
+                             "candidate_compiles": bool(candidate and candidate.ok),
+                             "aborted": abort is not None},
+                            round=rnd,
+                        )
                         if abort is not None:
                             if abort.note:
                                 ctx.notes.append(abort.note)
@@ -2804,6 +2965,24 @@ def run_arm(ctx: RunContext) -> dict[str, Any]:
         "model_failure": ctx.model_failure,
         "notes": ctx.notes,
     }
+    ctx.emit_event(
+        "run.finished",
+        {"status": status, "outcome": outcome,
+         "terminal_candidate": terminal,
+         "rounds_used": rounds_used,
+         "model_calls": ctx.model_calls,
+         "http_attempts": ctx.http_attempts,
+         "oracle_execs": ctx.oracle.exec_count,
+         "candidate_execs": ctx.cand_execs,
+         "compile_attempts": ctx.compile_attempts,
+         "compile_failures": ctx.compile_failures,
+         "counterexamples_recorded": len(recorded),
+         "counterexamples_disclosed": len(disclosed),
+         "failure_category": failure_category,
+         "final_candidate_compiles": bool(candidate is not None and candidate.ok),
+         "wall_clock_s": round(time.time() - ctx.wall_start, 3)},
+        round=rounds_used,
+    )
     ledger_status = ("completed" if status in (RESULT_OK, RESULT_BROKEN)
                      else status)
     if status == RESULT_BUDGET:

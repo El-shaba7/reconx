@@ -41,13 +41,14 @@ class PiBackend(BackendBase):
     experimental = True
 
     def __init__(self, model: str, thinking: str | None = None,
-                 timeout_s: float = 180.0):
+                 timeout_s: float = 180.0, max_tokens: int = 16384):
         if not model or not model.strip():
             raise BackendError("Pi backend requires a model id (backend.model)")
         self.model = model.strip()
         self.model_id = self.model
         self.thinking = (thinking or _DEFAULT_THINKING).strip()
         self.timeout = float(timeout_s)
+        self.max_tokens = int(max_tokens)
         self.pi_bin = shutil.which(_PI_BIN)
 
     def describe(self) -> dict[str, Any]:
@@ -58,6 +59,7 @@ class PiBackend(BackendBase):
             "model": self.model,
             "thinking": self.thinking,
             "timeout_s": self.timeout,
+            "max_tokens": self.max_tokens,
             "experimental": True,
         }
 

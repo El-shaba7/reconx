@@ -196,8 +196,9 @@ def test_usage_is_unavailable_not_invented():
 def test_describe_contains_no_secrets():
     backend = PiBackend(model="opencode-acp/opencode/space-bunny-free")
     d = backend.describe()
+    redacted = {k: v for k, v in d.items() if k != "max_tokens"}
     for key in ("api_key", "key", "token", "secret", "password"):
-        assert key not in str(d).lower(), f"secret key leaked: {key}"
+        assert key not in str(redacted).lower(), f"secret key leaked: {key}"
     assert d["kind"] == "pi"
     assert d["model"] == "opencode-acp/opencode/space-bunny-free"
     assert d["thinking"] == "xhigh"
