@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArenaApiError, arenaClient } from './api/arenaClient';
-import { connectRunStream, type SseConnectionHandle } from './api/sseClient';
+import { ArenaApiError } from './api/arenaClient';
+import { reconxBackend } from './api/backendAdapter';
+import type { SseConnectionHandle } from './api/sseClient';
 import { ArenaScene } from './scene/ArenaScene';
 import { enrichAclMessage } from './state/aclMapper';
 import { useArenaStore } from './state/useArenaStore';
@@ -54,6 +55,7 @@ export function App() {
     selectRun,
     applyEvent,
     getHighestSeq,
+    whenPacerDrained,
     loadOfflineJournal,
     seekReplay,
     setStreaming,
@@ -100,18 +102,21 @@ export function App() {
 
   const refreshBackendState = useCallback(async () => {
     try {
-      const health = await arenaClient.health();
+      const health = await reconxBackend.health();
       if (!health.ok) {
         setConnected(false);
         return;
       }
       setConnected(true);
-      const [tRes, rRes] = await Promise.all([arenaClient.targets(), arenaClient.runs()]);
-      setTargets(tRes.targets);
-      if (tRes.targets.length > 0 && !selectedTarget) {
-        setSelectedTarget(tRes.targets[0].id);
+      const [tList, rList] = await Promise.all([
+        reconxBackend.listTargets(),
+        reconxBackend.listRuns(),
+      ]);
+      setTargets(tList);
+      if (tList.length > 0 && !selectedTarget) {
+        setSelectedTarget(tList[0].id);
       }
-      setRuns(rRes.runs);
+      setRuns(rList);
     } catch {
       setConnected(false);
     }
@@ -133,7 +138,7 @@ export function App() {
       selectRun(runId, initialStatus);
       setStreaming(true, null);
 
-      sseRef.current = connectRunStream(
+      sseRef.current = reconxBackend.subscribeToRun(
         runId,
         () => getHighestSeq(),
         {
@@ -143,21 +148,25 @@ export function App() {
           onEvent: (ev) => {
             applyEvent(ev);
           },
-          onStreamEnd: () => {
-            setStreaming(false, null);
+          onStreamEnd: (endPayload) => {
             sseRef.current = null;
-            void refreshBackendState();
-            void Promise.all([
-              arenaClient.artifacts(runId),
-              arenaClient.acl(runId),
-              arenaClient.journal(runId),
-            ])
-              .then(([arts, aclRes, journalInfo]) => {
-                setArtifacts(arts);
-                setAclMessages(aclRes.messages);
-                setJournalComplete(journalInfo.complete);
-              })
-              .catch(() => undefined);
+            whenPacerDrained(() => {
+              const endStatus = typeof endPayload?.status === 'string' ? endPayload.status : null;
+              const endErr = typeof endPayload?.error === 'string' ? endPayload.error : null;
+              setStreaming(false, endStatus === 'failed' || endStatus === 'interrupted' ? endErr : null);
+              void refreshBackendState();
+              void Promise.all([
+                reconxBackend.getArtifacts(runId),
+                reconxBackend.getAcl(runId),
+                reconxBackend.getJournal(runId),
+              ])
+                .then(([arts, aclRes, journalInfo]) => {
+                  setArtifacts(arts);
+                  setAclMessages(aclRes.messages);
+                  setJournalComplete(journalInfo.complete);
+                })
+                .catch(() => undefined);
+            });
           },
           onError: (msg) => {
             setStreaming(true, msg);
@@ -169,6 +178,7 @@ export function App() {
       applyEvent,
       clearPreviewTimers,
       getHighestSeq,
+      whenPacerDrained,
       refreshBackendState,
       selectRun,
       setAclMessages,
@@ -200,7 +210,7 @@ export function App() {
     setConfigErrorHint(false);
     const clientRequestId = `desktop-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     try {
-      const record = await arenaClient.createRun({
+      const record = await reconxBackend.createRun({
         target: selectedTarget,
         backend_mode: backendMode,
         client_request_id: clientRequestId,
@@ -226,8 +236,8 @@ export function App() {
     setEvaluating(true);
     setBannerError(null);
     try {
-      await arenaClient.evaluate(live.runId);
-      const arts = await arenaClient.artifacts(live.runId);
+      await reconxBackend.evaluateRun(live.runId);
+      const arts = await reconxBackend.getArtifacts(live.runId);
       setArtifacts(arts);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
@@ -517,6 +527,7 @@ export function App() {
         text: rich.summary,
         round: m.round,
         isPreview: false,
+        classification: 'BACKEND_EVENT_PROJECTION' as const,
         timestamp: m.timestamp,
       };
     });

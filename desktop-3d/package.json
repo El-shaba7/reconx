@@ -11,6 +11,7 @@
     "build:electron": "tsc -p tsconfig.electron.json",
     "build:renderer": "tsc && vite build",
     "build": "npm run build:electron && npm run build:renderer",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js",
     "start": "npm run build && electron .",
     "dist:win": "npm run build && electron-builder --win --x64"
   },

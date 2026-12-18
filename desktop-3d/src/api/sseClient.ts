@@ -22,12 +22,13 @@ export function connectRunStream(
   let es: EventSource | null = null;
   let reconnectTimer: number | null = null;
   let retryAttempt = 0;
+  let highestSeenSeq = Math.max(0, getAfterSeq());
 
   const cleanBase = baseUrl.replace(/\/+$/, '');
 
   const openSource = () => {
     if (closed) return;
-    const after = Math.max(0, getAfterSeq());
+    const after = Math.max(highestSeenSeq, getAfterSeq());
     const url = `${cleanBase}/api/runs/${encodeURIComponent(runId)}/events?after=${after}&stream=1`;
     es = new EventSource(url);
 
@@ -40,6 +41,10 @@ export function connectRunStream(
       if (closed) return;
       try {
         const parsed = JSON.parse(msg.data) as ArenaEvent;
+        if (typeof parsed.seq !== 'number' || parsed.seq <= highestSeenSeq) {
+          return;
+        }
+        highestSeenSeq = parsed.seq;
         callbacks.onEvent(parsed);
       } catch {
         // Ignore malformed frame

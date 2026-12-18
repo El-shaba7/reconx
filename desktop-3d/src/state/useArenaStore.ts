@@ -341,9 +341,10 @@ function applyEventTransition(
       counters.refinement_rounds_completed += 1;
       break;
     case 'run.finished': {
-      runStatus = 'completed';
+      const hasErrorStatus = payload.status === 'error' || payload.status === 'failed';
+      runStatus = hasErrorStatus ? 'failed' : 'completed';
       journalComplete = true;
-      const ok = Boolean(payload.final_candidate_compiles) || payload.status === 'ok';
+      const ok = !hasErrorStatus && (payload.status === 'ok' || Boolean(payload.final_candidate_compiles));
       const finalState: RoverVisualState = ok ? 'success' : 'failed';
       for (const p of ARENA_4_ROSTER) {
         roverStates[p.id] = finalState;
@@ -605,6 +606,7 @@ export function useArenaStore(pacingSpeed: number = 1) {
   const liveQueueRef = useRef<ArenaEvent[]>([]);
   const maxQueuedSeqRef = useRef<number>(0);
   const pacerTimerRef = useRef<number | null>(null);
+  const pendingDrainCbRef = useRef<(() => void) | null>(null);
   const speedRef = useRef<number>(pacingSpeed);
   speedRef.current = Math.max(0.25, pacingSpeed);
 
@@ -619,6 +621,7 @@ export function useArenaStore(pacingSpeed: number = 1) {
       pacerTimerRef.current = null;
     }
     liveQueueRef.current = [];
+    pendingDrainCbRef.current = null;
   }, []);
 
   const scheduleBubbleExpiry = useCallback((event: ArenaEvent) => {
@@ -645,8 +648,20 @@ export function useArenaStore(pacingSpeed: number = 1) {
     if (liveQueueRef.current.length > 0) {
       const delayMs = Math.max(220, Math.round(1350 / speedRef.current));
       pacerTimerRef.current = window.setTimeout(drainNext, delayMs);
+    } else if (pendingDrainCbRef.current) {
+      const cb = pendingDrainCbRef.current;
+      pendingDrainCbRef.current = null;
+      cb();
     }
   }, [scheduleBubbleExpiry]);
+
+  const whenPacerDrained = useCallback((cb: () => void) => {
+    if (liveQueueRef.current.length === 0 && pacerTimerRef.current === null) {
+      cb();
+    } else {
+      pendingDrainCbRef.current = cb;
+    }
+  }, []);
 
   const selectRun = useCallback(
     (runId: string | null, status: RunStatus | null = null) => {
@@ -727,6 +742,7 @@ export function useArenaStore(pacingSpeed: number = 1) {
     selectRun,
     applyEvent,
     getHighestSeq,
+    whenPacerDrained,
     loadOfflineJournal,
     seekReplay,
     setStreaming,

@@ -316,6 +316,7 @@ export interface ArtifactsPayload {
   experiment_summary: Record<string, unknown> | null;
   candidates: CandidateArtifact[];
   counterexamples: CounterexampleArtifact[];
+  held_out?: Record<string, unknown> | null;
   held_out_behavioral_agreement: {
     result: unknown;
     scoring: unknown;
@@ -398,6 +399,7 @@ export interface CommsFeedItem {
   text: string;
   round: number | null;
   isPreview?: boolean;
+  classification?: 'BACKEND_EVENT_PROJECTION' | 'FRONTEND_SYNTHETIC';
   timestamp: string;
 }
 

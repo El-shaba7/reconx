@@ -2,4 +2,5 @@
 release/
 dist/
 dist-electron/
+dist-test/
 *.log

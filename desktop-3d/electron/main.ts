@@ -4,20 +4,38 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 
-const BACKEND_HOST = '127.0.0.1';
-const BACKEND_PORT = 8765;
-const HEALTH_URL = `http://${BACKEND_HOST}:${BACKEND_PORT}/api/health`;
+const BACKEND_HOST = process.env.RECONX_BACKEND_HOST || '127.0.0.1';
+const BACKEND_PORT = Number(process.env.RECONX_BACKEND_PORT || 8765);
+const API_BASE = (process.env.RECONX_API_BASE || `http://${BACKEND_HOST}:${BACKEND_PORT}`).replace(/\/+$/, '');
+const HEALTH_URL = `${API_BASE}/api/health`;
 
 let mainWindow: BrowserWindow | null = null;
 let backendProc: ChildProcess | null = null;
 
-function resolveRepoRoot(): string {
-  // dist-electron/main.js -> desktop-3d -> repo root
-  const candidate = path.resolve(__dirname, '..', '..');
-  if (fs.existsSync(path.join(candidate, 'reconx_arena'))) {
-    return candidate;
+function resolveRepoRoot(): string | null {
+  const candidates = [
+    process.env.RECONX_REPO_ROOT,
+    path.resolve(__dirname, '..', '..'),
+    path.resolve(process.cwd(), '..'),
+    process.cwd(),
+  ].filter((p): p is string => Boolean(p));
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.join(candidate, 'reconx_arena'))) {
+      return candidate;
+    }
   }
-  return path.resolve(process.cwd(), '..');
+  return null;
+}
+
+function resolvePythonExecutable(repoRoot: string): string {
+  if (process.env.RECONX_PYTHON) return process.env.RECONX_PYTHON;
+  const venvPython =
+    process.platform === 'win32'
+      ? path.join(repoRoot, '.venv', 'Scripts', 'python.exe')
+      : path.join(repoRoot, '.venv', 'bin', 'python');
+  if (fs.existsSync(venvPython)) return venvPython;
+  return process.platform === 'win32' ? 'python' : 'python3';
 }
 
 function checkBackendHealth(): Promise<{ ok: boolean; status?: number; payload?: unknown; error?: string }> {
@@ -75,6 +93,14 @@ async function startBackendProcess(): Promise<{ ok: boolean; alreadyRunning?: bo
   }
 
   const repoRoot = resolveRepoRoot();
+  if (!repoRoot) {
+    return {
+      ok: false,
+      error:
+        'reconx_arena package not found in repository root; start reconx_arena externally or set RECONX_REPO_ROOT.',
+    };
+  }
+  const pythonBin = resolvePythonExecutable(repoRoot);
   const sep = process.platform === 'win32' ? ';' : ':';
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -85,7 +111,7 @@ async function startBackendProcess(): Promise<{ ok: boolean; alreadyRunning?: bo
   let exitedEarly = false;
 
   const child = spawn(
-    'python',
+    pythonBin,
     [
       '-m',
       'reconx_arena',

@@ -51,7 +51,12 @@ export function LeftCommsPanel({ messages }: LeftCommsPanelProps) {
               <span className="dot yellow" />
               <span className="dot green" />
             </div>
-            <span className="terminal-title">fipa-acl.log</span>
+            <span
+              className="terminal-title"
+              title="Projected from backend reconx-event-v1 execution events (reconx-acl-v1)"
+            >
+              fipa-acl.log
+            </span>
             <div className="terminal-actions">
               <button
                 type="button"
@@ -81,7 +86,15 @@ export function LeftCommsPanel({ messages }: LeftCommsPanelProps) {
               </div>
             ) : (
               visibleMessages.map((m) => (
-                <div key={m.id} className="terminal-line">
+                <div
+                  key={m.id}
+                  className="terminal-line"
+                  title={
+                    m.isPreview
+                      ? 'FRONTEND_SYNTHETIC (visual preview)'
+                      : 'BACKEND_EVENT_PROJECTION (reconx-acl-v1)'
+                  }
+                >
                   <span className="term-round">[{m.round !== null ? `R${m.round}` : 'R-'}]</span>{' '}
                   <span className="term-route">
                     {m.sender} -&gt; {m.receiver}

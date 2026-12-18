@@ -32,7 +32,9 @@ export function RunSummaryCard({
   const cexCount =
     artifacts?.differential.counterexamples_recorded ?? counters.counterexamples_recorded;
   const heldOut = artifacts?.held_out_behavioral_agreement ?? null;
-  const isOk = opStatus === 'ok' || opStatus === 'completed' || compiles === true;
+  const isErrorStatus =
+    opStatus === 'error' || opStatus === 'failed' || opStatus === 'interrupted';
+  const isOk = !isErrorStatus && (opStatus === 'ok' || opStatus === 'completed');
   const isLiveLlm = runRecord?.backend_mode === 'config';
 
   return (
@@ -43,7 +45,9 @@ export function RunSummaryCard({
       <div className="summary-header">
         <div className="summary-title-group">
           <span className={`summary-dot ${isOk ? 'ok' : 'fail'}`} />
-          <span className="summary-title">RUN COMPLETE — {target}</span>
+          <span className="summary-title">
+            {isOk ? 'RUN COMPLETE' : 'RUN FAILED'} — {target}
+          </span>
           <span className={`mode-indicator ${isLiveLlm ? 'llm' : 'mock'}`}>
             {isLiveLlm ? 'LIVE LLM' : 'MOCK'}
           </span>
@@ -90,7 +94,9 @@ export function RunSummaryCard({
         <div className="summary-cell">
           <span className="cell-label">Accuracy</span>
           {heldOut?.final?.agreement !== undefined ? (
-            <code className="val-ok">{heldOut.final.agreement}%</code>
+            <code className={heldOut.final.agreement === 100 ? 'val-ok' : ''}>
+              {heldOut.final.agreement}%
+            </code>
           ) : (
             <button
               type="button"

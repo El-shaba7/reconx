@@ -1,6 +1,6 @@
 import { Copy, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { arenaClient } from '../api/arenaClient';
+import { reconxBackend } from '../api/backendAdapter';
 import type { ArtifactsPayload, ReplayCounters, RunRecord } from '../types/arena';
 
 interface OutputModalProps {
@@ -47,8 +47,8 @@ export function OutputModal({
     let cancelled = false;
     setLoadingCode(true);
     setCodeError(null);
-    void arenaClient
-      .candidateSource(runId, selectedCandidateName)
+    void reconxBackend
+      .getCandidateSource(runId, selectedCandidateName)
       .then((res) => {
         if (!cancelled) {
           setCandidateSource(res.source);

@@ -32,28 +32,48 @@ export class ArenaClient {
   }
 
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      headers: {
-        'Content-Type': 'application/json',
-        ...(init?.headers ?? {}),
-      },
-      ...init,
-    });
-    let data: unknown = null;
+    const controller = new AbortController();
+    const timer =
+      typeof globalThis.setTimeout === 'function'
+        ? globalThis.setTimeout(() => controller.abort(), 15_000)
+        : null;
     try {
-      data = await res.json();
-    } catch {
-      // Non-JSON response
-    }
-    if (!res.ok) {
-      const errObj = (data as { error?: { code?: string; message?: string } } | null)?.error;
+      const res = await fetch(`${this.baseUrl}${path}`, {
+        headers: {
+          'Content-Type': 'application/json',
+          ...(init?.headers ?? {}),
+        },
+        signal: init?.signal ?? controller.signal,
+        ...init,
+      });
+      let data: unknown = null;
+      try {
+        data = await res.json();
+      } catch {
+        // Non-JSON response
+      }
+      if (!res.ok) {
+        const errObj = (data as { error?: { code?: string; message?: string } } | null)?.error;
+        throw new ArenaApiError(
+          errObj?.message || `HTTP ${res.status}`,
+          res.status,
+          errObj?.code
+        );
+      }
+      return data as T;
+    } catch (err) {
+      if (err instanceof ArenaApiError) throw err;
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new ArenaApiError('Request timed out contacting ReconX backend', 504, 'timeout');
+      }
       throw new ArenaApiError(
-        errObj?.message || `HTTP ${res.status}`,
-        res.status,
-        errObj?.code
+        err instanceof Error ? err.message : 'Backend connection failed',
+        0,
+        'network_error'
       );
+    } finally {
+      if (timer !== null) globalThis.clearTimeout(timer);
     }
-    return data as T;
   }
 
   health(): Promise<HealthResponse> {
