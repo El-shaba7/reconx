@@ -40,9 +40,9 @@ export function App() {
 
   const [targets, setTargets] = useState<TargetInfo[]>([]);
   const [selectedTarget, setSelectedTarget] = useState<string>('');
-  const [backendMode, setBackendMode] = useState<'mock' | 'config'>('config');
+  const [backendMode, setBackendMode] = useState<'mock' | 'config'>('mock');
   const [configErrorHint, setConfigErrorHint] = useState(false);
-  const [participants] = useState<Participant[]>(ARENA_4_ROSTER);
+  const [participants, setParticipants] = useState<Participant[]>(ARENA_4_ROSTER);
   const [runs, setRuns] = useState<RunRecord[]>([]);
   const [selectedParticipantId, setSelectedParticipantId] = useState<string | null>('orchestrator');
 
@@ -108,10 +108,18 @@ export function App() {
         return;
       }
       setConnected(true);
-      const [tList, rList] = await Promise.all([
+      const [tList, rList, pList, caps] = await Promise.all([
         reconxBackend.listTargets(),
         reconxBackend.listRuns(),
+        reconxBackend.listParticipants().catch(() => [] as Participant[]),
+        reconxBackend.capabilities().catch(() => null),
       ]);
+      if (pList.length > 0) {
+        setParticipants(pList);
+      }
+      if (caps?.backend?.configured) {
+        setBackendMode((prev) => prev);
+      }
       setTargets(tList);
       if (tList.length > 0 && !selectedTarget) {
         setSelectedTarget(tList[0].id);

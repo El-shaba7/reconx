@@ -36,6 +36,10 @@ export function RunSummaryCard({
     opStatus === 'error' || opStatus === 'failed' || opStatus === 'interrupted';
   const isOk = !isErrorStatus && (opStatus === 'ok' || opStatus === 'completed');
   const isLiveLlm = runRecord?.backend_mode === 'config';
+  const rr = artifacts?.run_result as Record<string, unknown> | null | undefined;
+  const requestedModel = typeof rr?.model === 'string' ? rr.model : null;
+  const actualModel = typeof rr?.response_model === 'string' ? rr.response_model : requestedModel;
+  const modelChanged = Boolean(requestedModel && actualModel && requestedModel !== actualModel);
 
   return (
     <section
@@ -62,7 +66,14 @@ export function RunSummaryCard({
         </button>
       </div>
 
-      <div className="summary-run-id">{runId}</div>
+      <div className="summary-run-id">
+        {runId}
+        {actualModel ? (
+          <span style={{ marginLeft: 8, opacity: 0.85 }}>
+            · {modelChanged ? `Requested: ${requestedModel} → Actual: ${actualModel}` : `Model: ${actualModel}`}
+          </span>
+        ) : null}
+      </div>
 
       <div className="summary-grid summary-grid-6">
         <div className="summary-cell">

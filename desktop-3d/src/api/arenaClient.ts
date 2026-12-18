@@ -80,6 +80,15 @@ export class ArenaClient {
     return this.request<HealthResponse>('/api/health');
   }
 
+  capabilities(): Promise<{
+    ok: boolean;
+    version: string;
+    backend: { config_name: string | null; kind: string; model: string; configured: boolean; config_error?: string };
+    toolchain: { gcc: boolean; pi: boolean };
+  }> {
+    return this.request('/api/capabilities');
+  }
+
   targets(): Promise<{ targets: TargetInfo[] }> {
     return this.request<{ targets: TargetInfo[] }>('/api/targets');
   }

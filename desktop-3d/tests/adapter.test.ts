@@ -213,3 +213,52 @@ test('parseOfflineJournal validates complete vs incomplete journals', () => {
   assert.equal(incomplete.complete, false);
   assert.equal(incomplete.events.length, 1);
 });
+
+test('ArenaClient capabilities and participants parse backend discovery', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith('/api/capabilities')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          version: 'reconx-arena-api-v1',
+          backend: { config_name: 'smoke.json', kind: 'mock', model: 'mock-backend-v1', configured: false },
+          toolchain: { gcc: true, pi: false },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/api/participants')) {
+      return new Response(
+        JSON.stringify({
+          participants: [
+            { id: 'orchestrator', name: 'Orchestrator', kind: 'coordinator', llm: false, description: 'Master' },
+            { id: 'implementer', name: 'Implementer', kind: 'model', llm: true, description: 'Coder' },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const client = new ArenaClient('http://127.0.0.1:8765');
+    const caps = await client.capabilities();
+    assert.equal(caps.backend.configured, false);
+    assert.equal(caps.toolchain.gcc, true);
+    const parts = await client.participants();
+    assert.equal(parts.participants.length, 2);
+    assert.equal(parts.participants[1].id, 'implementer');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('mapEventToRichAcl maps failed and interrupted run.finished to failure', () => {
+  const failed = mapEventToRichAcl('run.finished', { status: 'error', final_candidate_compiles: false }, 1);
+  assert.equal(failed.performative, 'failure');
+  const interrupted = mapEventToRichAcl('run.finished', { status: 'interrupted' }, 0);
+  assert.equal(interrupted.performative, 'failure');
+});

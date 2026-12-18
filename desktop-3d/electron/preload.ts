@@ -11,6 +11,7 @@ export interface BackendStartResult {
   ok: boolean;
   alreadyRunning?: boolean;
   pid?: number;
+  apiBase?: string;
   error?: string;
 }
 
@@ -22,10 +23,20 @@ export interface OpenJournalResult {
   error?: string;
 }
 
+export interface DesktopPathsResult {
+  userData: string;
+  runsRoot: string;
+  registryDir: string;
+  logsDir: string;
+  repoRoot: string | null;
+}
+
 export interface ReconxDesktopBridge {
   getApiBase: () => string;
+  getApiBaseAsync: () => Promise<string>;
   checkBackend: () => Promise<BackendHealthResult>;
   startBackend: () => Promise<BackendStartResult>;
+  getPaths: () => Promise<DesktopPathsResult>;
   openJournalFile: () => Promise<OpenJournalResult>;
 }
 
@@ -36,8 +47,10 @@ const apiBase = (
 
 const bridge: ReconxDesktopBridge = {
   getApiBase: () => apiBase,
+  getApiBaseAsync: () => ipcRenderer.invoke('desktop:getApiBase'),
   checkBackend: () => ipcRenderer.invoke('desktop:checkBackend'),
   startBackend: () => ipcRenderer.invoke('desktop:startBackend'),
+  getPaths: () => ipcRenderer.invoke('desktop:getPaths'),
   openJournalFile: () => ipcRenderer.invoke('desktop:openJournalFile'),
 };
 

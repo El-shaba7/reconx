@@ -21,9 +21,17 @@ export interface CreateRunRequest {
   config_path?: string;
 }
 
+export interface BackendCapabilities {
+  ok: boolean;
+  version: string;
+  backend: { config_name: string | null; kind: string; model: string; configured: boolean; config_error?: string };
+  toolchain: { gcc: boolean; pi: boolean };
+}
+
 export interface ReconXBackend {
   readonly baseUrl: string;
   health(): Promise<HealthResponse>;
+  capabilities(): Promise<BackendCapabilities>;
   listTargets(): Promise<TargetInfo[]>;
   listParticipants(): Promise<Participant[]>;
   listRuns(params?: { target?: string; status?: string }): Promise<RunRecord[]>;
@@ -118,6 +126,10 @@ export class HttpReconXBackend implements ReconXBackend {
 
   health(): Promise<HealthResponse> {
     return this.client.health();
+  }
+
+  capabilities(): Promise<BackendCapabilities> {
+    return this.client.capabilities();
   }
 
   async listTargets(): Promise<TargetInfo[]> {

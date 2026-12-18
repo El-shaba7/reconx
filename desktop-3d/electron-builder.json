@@ -10,6 +10,56 @@
     "dist-electron/**/*",
     "package.json"
   ],
+  "extraResources": [
+    {
+      "from": "../src",
+      "to": "backend/src",
+      "filter": ["**/*", "!**/__pycache__/**", "!**/*.pyc"]
+    },
+    {
+      "from": "../reconx_arena",
+      "to": "backend/reconx_arena",
+      "filter": ["**/*", "!**/__pycache__/**", "!**/*.pyc"]
+    },
+    {
+      "from": "../config",
+      "to": "backend/config"
+    },
+    {
+      "from": "../targets",
+      "to": "backend/targets"
+    },
+    {
+      "from": "../pyproject.toml",
+      "to": "backend/pyproject.toml"
+    }
+  ],
+  "linux": {
+    "category": "Development",
+    "target": [
+      {
+        "target": "AppImage",
+        "arch": ["x64"]
+      },
+      {
+        "target": "tar.gz",
+        "arch": ["x64"]
+      }
+    ]
+  },
+  "mac": {
+    "category": "public.app-category.developer-tools",
+    "target": [
+      {
+        "target": "dmg",
+        "arch": ["x64", "arm64"]
+      },
+      {
+        "target": "zip",
+        "arch": ["x64", "arm64"]
+      }
+    ]
+  },
   "win": {
     "target": [
       {
