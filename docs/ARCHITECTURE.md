@@ -1496,6 +1496,33 @@ vs `ModelCallError` vs `candidate_broken` are distinct; compile failure
 separate; `NativeBuildError`; `BackendError`; `LedgerInvariantError`
 (claims rejected); invalid spec deltas keep last valid spec; no partial
 truncated source/spec; `status=ok` execution-only; `candidate_broken`
-scored-0.0; `NO_CANDIDATE` predefined-0.0 ITT; pipeline defects not
-converted to zero; `report` doesn't gate, `eval` + `verify` do;
-`preflight` read-only gate. 
+scored-0.0; `NO_CANDIDATE` predefined-0.0 ITT; pipeline defects not converted to zero; `report` doesn't gate, `eval` +
+`verify` do; `preflight` read-only gate.
+
+---
+
+## 7. Component Responsibilities, Arm B vs. Arm D, and Desktop 3D Arena
+
+```mermaid
+flowchart LR
+  ORCH["Orchestrator\nsrc/reconx/arms.py"] -->|"initial + cex prompts"| IMPL["Implementer\nbackend.py / pi_backend.py"]
+  ORCH -->|"black-box stdin/stdout/exit"| ORACLE["Reference Oracle\nTargetOracle (build/bin/*)"]
+  IMPL -->|"C11 source"| COMP["Compiler & Runtime\ngcc -O1 -std=c11 + observe.py"]
+  COMP -->|"compiled candidate"| DIFF["Differential Tester\nsrc/reconx/diff.py"]
+  ORACLE --> DIFF
+  DIFF -->|"disclosed counterexamples"| ORCH
+  DEEPRE["Deep RE Pre-Analysis (Arm D only)\nobjdump / rizin / ghidra_headless"] -->|"sanitized structural hints"| ORCH
+  ORCH -->|"reconx-event-v1 SSE"| ARENA["Desktop 3D Arena\ndesktop-3d/ (React + Three.js)"]
+```
+
+### Component Summary
+
+- **Orchestrator (`src/reconx/runner.py`, `src/reconx/arms.py`):** Manages fixed budgets, splits, round progression, SQLite evidence ledger (`ledger.sqlite`), and fail-closed error handling.
+- **Implementer (`src/reconx/backend.py`, `src/reconx/pi_backend.py`):** Synthesizes and refines C11 candidate programs from prompts; has no direct access to `targets/*.c` or held-out splits.
+- **Reference Oracle (`src/reconx/targets.py::TargetOracle`):** Executes the compiled, stripped target binary under `observe.run_observed` process containment (`timeout_s=2.0`, `mem_mb=512`, `out_cap_bytes=1048576`).
+- **Differential Tester (`src/reconx/diff.py::diff_test`):** Compares `(stdout, stderr, exit_code, timed_out, output_limit)` byte-for-byte over the `100`-input refinement pool and records counterexamples.
+- **Compiler / Runtime (`src/reconx/candidate.py`, `src/reconx/observe.py`):** Compiles candidate C11 sources with `gcc -O1 -std=c11` and executes them in the same isolated sandbox as the oracle.
+- **Deep RE Tool Boundary (`src/reconx/tool_agents.py`, `src/reconx/arms.py`):**
+  - **Arm B:** Strictly black-box (`deep_re=False` always); the Implementer sees only initial I/O examples, disclosed counterexamples, and compiler diagnostics.
+  - **Arm D (`--deep-re`):** Only when `ctx.deep_re=True` and `ctx.arm == "D"` does ReconX invoke `run_deep_re_preanalysis()` (`objdump`, optional `rizin`/`r2`, optional `ghidra_headless` via `ExportDecompiledFunctions.java`) and cache/record sanitized structural hints (`deep-re-cache-v2`).
+- **Desktop 3D Arena (`desktop-3d/`):** Connects to `reconx_arena` over HTTP + SSE (`reconx-event-v1`) to visualize runs in a 3D robotics lab (`BACKEND_EVENT_PROJECTION`). See [`desktop-3d/README.md`](../desktop-3d/README.md).

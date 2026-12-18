@@ -220,12 +220,21 @@ src/reconx/         package: config, observe, targets, generator, ledger,
                     arms, runner, evaluate, report, verify, preflight,
                     provenance, __main__
 config/             pilot.json (frozen A/B/C), smoke.json
-docs/               EXPERIMENT_DESIGN.md, ARCHITECTURE.md, AGENT_WORKFLOW.md,
-                    DATA_FLOW.md, PREREGISTERED_PROTOCOL.json,
-                    BC_V6_PROTOCOL_FREEZE.json
-tests/              pytest suite (cross-platform containment, Phase 1-4
+desktop-3d/         Electron + React + Three.js 3D Arena visualizer & HUD
+docs/               EXPERIMENT_DESIGN.md, ARCHITECTURE.md, DEVELOPMENT.md,
+                    AGENT_WORKFLOW.md, DATA_FLOW.md, experiments/,
+                    PREREGISTERED_PROTOCOL.json, BC_V6_PROTOCOL_FREEZE.json
+tests/              pytest suite (cross-platform containment, Phase 1-6
                     invariants, CTAP unit/integration/ablation, leakage & smoke)
 ```
+
+## Documentation & Verification
+
+- **Architecture & Data Flow:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/DATA_FLOW.md`](docs/DATA_FLOW.md), [`docs/AGENT_WORKFLOW.md`](docs/AGENT_WORKFLOW.md)
+- **Experiment Design:** [`docs/EXPERIMENT_DESIGN.md`](docs/EXPERIMENT_DESIGN.md)
+- **Developer Guide:** [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)
+- **Desktop 3D Arena:** [`desktop-3d/README.md`](desktop-3d/README.md)
+- **Latest Exploratory Arm D + Deep RE Record (`pktdec` only):** [`docs/experiments/ARM_D_DEEP_RE_PKTDEC.md`](docs/experiments/ARM_D_DEEP_RE_PKTDEC.md) and focused video [`desktop-3d/docs/verification/ARM_D_DEEP_RE_VIDEO_VERIFICATION.md`](desktop-3d/docs/verification/ARM_D_DEEP_RE_VIDEO_VERIFICATION.md) (`arena-20261218-033534-pktdec-77ab72`: Round 0 `68%` → Round 1 `100%` on `200` `pktdec` held-out cases via `subq-savant-1.4-free` after Bansos `429` failover from requested Nemotron 3.5; `objdump` + `strings` only, no Ghidra/radare2/Rizin)
 
 ## License
 
