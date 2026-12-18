@@ -545,6 +545,11 @@ function reducer(state: LiveArenaState, action: Action): LiveArenaState {
         }
       }
 
+      const batteriesChanged = workers.some((w) => batteries[w] !== state.batteries[w]);
+      if (!batteriesChanged && chargingId === state.chargingAgentId) {
+        return state;
+      }
+
       return { ...state, batteries, chargingAgentId: chargingId };
     }
     case 'RETURN_TO_IDLE':

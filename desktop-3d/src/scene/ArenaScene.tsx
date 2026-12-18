@@ -1,6 +1,6 @@
-import { OrbitControls, Sparkles } from '@react-three/drei';
+import { Environment, Lightformer, OrbitControls, Sparkles } from '@react-three/drei';
 import { Canvas } from '@react-three/fiber';
-import { Component, useMemo, type ErrorInfo, type ReactNode } from 'react';
+import { Component, memo, useMemo, type ErrorInfo, type ReactNode } from 'react';
 import type {
   FlyingCapsule,
   Participant,
@@ -58,7 +58,7 @@ interface ArenaSceneProps {
   targetDoc: TargetDocState | null;
 }
 
-export function ArenaScene({
+export const ArenaScene = memo(function ArenaScene({
   participants,
   roverStates,
   batteries,
@@ -84,15 +84,41 @@ export function ArenaScene({
           <color attach="background" args={['#0d1f3c']} />
           <fog attach="fog" args={['#0d1f3c', 14, 34]} />
 
-          {/* Studio 3-point lighting */}
-          <hemisphereLight args={['#8ec5ff', '#0b1930', 0.72]} />
+          {/* Studio 3-point lighting + procedural IBL */}
+          <hemisphereLight args={['#8ec5ff', '#0b1930', 0.52]} />
+          <Environment resolution={128}>
+            <Lightformer
+              form="rect"
+              intensity={1.4}
+              color="#e0f2fe"
+              scale={[10, 4, 1]}
+              position={[0, 8, 2]}
+              rotation={[Math.PI / 2, 0, 0]}
+            />
+            <Lightformer
+              form="rect"
+              intensity={1.1}
+              color="#38bdf8"
+              scale={[8, 2, 1]}
+              position={[-7, 3, -5]}
+              rotation={[0, Math.PI / 4, 0]}
+            />
+            <Lightformer
+              form="rect"
+              intensity={0.9}
+              color="#fff7ed"
+              scale={[6, 3, 1]}
+              position={[7, 4, 5]}
+              rotation={[0, -Math.PI / 3, 0]}
+            />
+          </Environment>
           <directionalLight
             position={[9, 14, 7]}
             intensity={1.55}
             color="#fff7ed"
             castShadow
-            shadow-mapSize-width={2048}
-            shadow-mapSize-height={2048}
+            shadow-mapSize-width={1024}
+            shadow-mapSize-height={1024}
             shadow-camera-near={1}
             shadow-camera-far={35}
             shadow-camera-left={-9}
@@ -142,4 +168,4 @@ export function ArenaScene({
       </CanvasErrorBoundary>
     </div>
   );
-}
+});

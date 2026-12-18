@@ -1,6 +1,6 @@
 import { Html } from '@react-three/drei';
 import { useFrame } from '@react-three/fiber';
-import { useRef } from 'react';
+import { memo, useRef } from 'react';
 import * as THREE from 'three';
 import { PERFORMATIVE_COLORS, PERFORMATIVE_LABELS } from '../state/aclMapper';
 import type { Participant, RobotSpeechBubble, RoverVisualState } from '../types/arena';
@@ -47,7 +47,7 @@ function shortFloorLabel(participantId: string, fallbackName: string): string {
   }
 }
 
-export function RoverBot({
+export const RoverBot = memo(function RoverBot({
   participant,
   dockPosition,
   workstationPosition,
@@ -94,6 +94,9 @@ export function RoverBot({
     Array.from({ length: TRAIL_COUNT }, () => new THREE.Vector3(...startPos))
   );
   const trailTimerRef = useRef(0);
+  const targetPosScratchRef = useRef(new THREE.Vector3());
+  const toTargetScratchRef = useRef(new THREE.Vector3());
+  const desiredVelScratchRef = useRef(new THREE.Vector3());
 
   const scale = isMaster ? 1.2 : 1.0;
 
@@ -105,7 +108,7 @@ export function RoverBot({
     if (!root || !body) return;
 
     // 1. Idle + Charging -> dock at CHARGER; Idle -> roam square floor; Active -> dock at Workstation
-    const targetPos = new THREE.Vector3(...dockPosition);
+    const targetPos = targetPosScratchRef.current;
     const activeCharging = isCharging && visualState === 'idle' && !isMaster;
 
     if (isMaster) {
@@ -121,10 +124,10 @@ export function RoverBot({
     }
 
     // 2. Smooth 2-wheel locomotion & steering
-    const toTarget = new THREE.Vector3().subVectors(targetPos, posRef.current);
+    const toTarget = toTargetScratchRef.current.subVectors(targetPos, posRef.current);
     const dist = toTarget.length();
     const maxSpeed = visualState === 'idle' && !activeCharging ? 0.95 : 2.6;
-    const desiredVel = new THREE.Vector3();
+    const desiredVel = desiredVelScratchRef.current.set(0, 0, 0);
     if (dist > 0.02) {
       desiredVel.copy(toTarget).normalize().multiplyScalar(Math.min(maxSpeed, dist * 3.2));
     }
@@ -298,8 +301,11 @@ export function RoverBot({
     trailTimerRef.current += dt;
     if (trailTimerRef.current >= 0.09) {
       trailTimerRef.current = 0;
-      trailPointsRef.current.pop();
-      trailPointsRef.current.unshift(posRef.current.clone());
+      const recycled = trailPointsRef.current.pop();
+      if (recycled) {
+        recycled.copy(posRef.current);
+        trailPointsRef.current.unshift(recycled);
+      }
     }
     for (let i = 0; i < TRAIL_COUNT; i++) {
       const m = trailRefs.current[i];
@@ -642,4 +648,4 @@ export function RoverBot({
       </group>
     </>
   );
-}
+});

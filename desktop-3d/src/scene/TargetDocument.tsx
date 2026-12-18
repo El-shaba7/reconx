@@ -1,5 +1,5 @@
 import { useFrame } from '@react-three/fiber';
-import { useEffect, useMemo, useRef } from 'react';
+import { memo, useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
 import type { TargetDocStatus } from '../types/arena';
 import { MASTER_CONSOLE_POS } from './StageSlots';
@@ -20,7 +20,7 @@ const STATUS_COLORS: Record<TargetDocStatus, string> = {
   error: '#fb7185',
 };
 
-export function TargetDocument({
+export const TargetDocument = memo(function TargetDocument({
   fromPosition,
   toPosition,
   status,
@@ -41,6 +41,7 @@ export function TargetDocument({
 
   const targetColor = useMemo(() => new THREE.Color(STATUS_COLORS[status]), [status]);
   const currentColor = useRef(new THREE.Color(STATUS_COLORS.queued));
+  const restVecRef = useRef(new THREE.Vector3());
 
   useFrame((state, delta) => {
     const grp = groupRef.current;
@@ -51,7 +52,7 @@ export function TargetDocument({
       const targetX = MASTER_CONSOLE_POS[0];
       const targetY = MASTER_CONSOLE_POS[1] + 1.25 + Math.sin(tClock * 2.4) * 0.04;
       const targetZ = MASTER_CONSOLE_POS[2];
-      grp.position.lerp(new THREE.Vector3(targetX, targetY, targetZ), Math.min(1, delta * 6));
+      grp.position.lerp(restVecRef.current.set(targetX, targetY, targetZ), Math.min(1, delta * 6));
       grp.rotation.x = THREE.MathUtils.lerp(grp.rotation.x, -0.35, Math.min(1, delta * 6));
       grp.rotation.y = Math.sin(tClock * 0.7) * 0.16;
       grp.rotation.z = 0;
@@ -143,4 +144,4 @@ export function TargetDocument({
       </mesh>
     </group>
   );
-}
+});

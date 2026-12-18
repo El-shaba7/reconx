@@ -754,7 +754,7 @@ body,
 }
 
 .terminal-empty {
-  color: #64748b;
+  color: #94a3b8;
 }
 
 .term-prompt {
@@ -768,7 +768,7 @@ body,
 }
 
 .term-round {
-  color: #64748b;
+  color: #94a3b8;
 }
 
 .term-route {
@@ -852,7 +852,7 @@ body,
 .summary-run-id {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 10px;
-  color: #64748b;
+  color: #94a3b8;
   margin: 2px 0 8px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1150,7 +1150,7 @@ body,
 .line-no {
   width: 36px;
   flex-shrink: 0;
-  color: #475569;
+  color: #64748b;
   user-select: none;
   text-align: right;
   padding-right: 10px;

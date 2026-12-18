@@ -1,4 +1,7 @@
-export function CommandDeck() {
+import { Grid } from '@react-three/drei';
+import { memo } from 'react';
+
+export const CommandDeck = memo(function CommandDeck() {
   const width = 12;
   const depth = 10;
 
@@ -23,8 +26,19 @@ export function CommandDeck() {
         <meshStandardMaterial color="#173363" metalness={0.35} roughness={0.52} />
       </mesh>
 
-      {/* Subtle brushed grid lines */}
-      <gridHelper args={[11.4, 24, '#244e94', '#163569']} position={[0, 0.27, 0]} />
+      {/* Anti-aliased fading studio floor grid */}
+      <Grid
+        position={[0, 0.268, 0]}
+        args={[11.4, 9.4]}
+        cellSize={0.5}
+        cellThickness={0.5}
+        cellColor="#1b3f7a"
+        sectionSize={2.0}
+        sectionThickness={0.9}
+        sectionColor="#2c5ba8"
+        fadeDistance={16}
+        fadeStrength={1.2}
+      />
 
       {/* Crisp cyan perimeter trim */}
       <mesh position={[0, 0.27, -depth * 0.5 + 0.14]}>
@@ -59,4 +73,4 @@ export function CommandDeck() {
       ))}
     </group>
   );
-}
+});

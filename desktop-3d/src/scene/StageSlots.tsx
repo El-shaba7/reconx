@@ -1,3 +1,4 @@
+import { memo, useCallback, useMemo } from 'react';
 import type {
   FlyingCapsule,
   Participant,
@@ -116,7 +117,7 @@ interface StageSlotsProps {
   targetDoc: TargetDocState | null;
 }
 
-export function StageSlots({
+export const StageSlots = memo(function StageSlots({
   slots,
   roverStates,
   batteries,
@@ -129,8 +130,20 @@ export function StageSlots({
   onSelectParticipant,
   targetDoc,
 }: StageSlotsProps) {
-  const findPos = (id: string): [number, number, number] =>
-    slots.find((s) => s.participant.id === id)?.dockPosition ?? MASTER_DOCK_POS;
+  const findPos = useCallback(
+    (id: string): [number, number, number] =>
+      slots.find((s) => s.participant.id === id)?.dockPosition ?? MASTER_DOCK_POS,
+    [slots]
+  );
+
+  const docFromPos = useMemo(
+    () => (targetDoc ? findPos(targetDoc.fromParticipantId) : MASTER_DOCK_POS),
+    [findPos, targetDoc]
+  );
+  const docToPos = useMemo(
+    () => (targetDoc ? findPos(targetDoc.toParticipantId) : MASTER_DOCK_POS),
+    [findPos, targetDoc]
+  );
 
   const isArenaIdle = Object.values(roverStates).every((s) => s === 'idle');
   const chargingActive = Boolean(chargingAgentId && isArenaIdle);
@@ -140,22 +153,43 @@ export function StageSlots({
       {/* Single Right-Wall Charging Station */}
       <ChargingStation chargingActive={chargingActive} hideLabels={hideLabels} />
 
-      {/* 3D Computer Workstations & Master Command Console */}
+      {/* 3D Computer Workstations & Master Command Console + Recessed Station Pads */}
       {slots.map((slot) => {
         const state = roverStates[slot.participant.id] ?? 'idle';
         const isWorkingAtDesk = state !== 'idle';
+        const padRadius = slot.isMaster ? 1.15 : 0.92;
         return (
-          <Workstation
-            key={`ws-${slot.participant.id}`}
-            roleId={slot.participant.id}
-            label={slot.workstationLabel}
-            position={slot.workstationPosition}
-            rotationY={slot.workstationRotationY}
-            accentColor={slot.accentColor}
-            active={isWorkingAtDesk}
-            isMaster={slot.isMaster}
-            hideLabels={hideLabels}
-          />
+          <group key={`ws-${slot.participant.id}`}>
+            <mesh
+              receiveShadow
+              position={[slot.workstationPosition[0], 0.022, slot.workstationPosition[2]]}
+              rotation={[-Math.PI / 2, 0, 0]}
+            >
+              <circleGeometry args={[padRadius, 36]} />
+              <meshStandardMaterial color="#0d1e38" metalness={0.55} roughness={0.42} />
+            </mesh>
+            <mesh
+              position={[slot.workstationPosition[0], 0.024, slot.workstationPosition[2]]}
+              rotation={[-Math.PI / 2, 0, 0]}
+            >
+              <ringGeometry args={[padRadius - 0.045, padRadius, 36]} />
+              <meshBasicMaterial
+                color={slot.accentColor}
+                transparent
+                opacity={isWorkingAtDesk ? 0.58 : 0.22}
+              />
+            </mesh>
+            <Workstation
+              roleId={slot.participant.id}
+              label={slot.workstationLabel}
+              position={slot.workstationPosition}
+              rotationY={slot.workstationRotationY}
+              accentColor={slot.accentColor}
+              active={isWorkingAtDesk}
+              isMaster={slot.isMaster}
+              hideLabels={hideLabels}
+            />
+          </group>
         );
       })}
 
@@ -188,8 +222,8 @@ export function StageSlots({
 
       {targetDoc && (
         <TargetDocument
-          fromPosition={findPos(targetDoc.fromParticipantId)}
-          toPosition={findPos(targetDoc.toParticipantId)}
+          fromPosition={docFromPos}
+          toPosition={docToPos}
           status={targetDoc.status}
           flightKey={targetDoc.flightKey}
           restingOnDesk={
@@ -200,4 +234,4 @@ export function StageSlots({
       )}
     </group>
   );
-}
+});

@@ -1,6 +1,6 @@
 import { Html } from '@react-three/drei';
 import { useFrame } from '@react-three/fiber';
-import { useRef } from 'react';
+import { memo, useRef } from 'react';
 import * as THREE from 'three';
 
 export interface WorkstationProps {
@@ -14,7 +14,7 @@ export interface WorkstationProps {
   hideLabels?: boolean;
 }
 
-export function Workstation({
+export const Workstation = memo(function Workstation({
   roleId,
   label,
   position,
@@ -28,11 +28,34 @@ export function Workstation({
   const screenRightRef = useRef<THREE.MeshStandardMaterial>(null);
   const stripRef = useRef<THREE.MeshStandardMaterial>(null);
 
-  useFrame((state) => {
-    const pulse = active ? 0.95 + Math.sin(state.clock.elapsedTime * 5.0) * 0.25 : 0.35;
-    if (screenLeftRef.current) screenLeftRef.current.emissiveIntensity = pulse;
-    if (screenRightRef.current) screenRightRef.current.emissiveIntensity = pulse;
-    if (stripRef.current) stripRef.current.emissiveIntensity = active ? 1.2 : 0.45;
+  useFrame((state, delta) => {
+    const dt = Math.min(delta, 0.05);
+    const targetPulse = active ? 0.95 + Math.sin(state.clock.elapsedTime * 5.0) * 0.25 : 0.35;
+    const targetStrip = active ? 1.2 : 0.45;
+    if (screenLeftRef.current) {
+      screenLeftRef.current.emissiveIntensity = THREE.MathUtils.damp(
+        screenLeftRef.current.emissiveIntensity,
+        targetPulse,
+        8,
+        dt
+      );
+    }
+    if (screenRightRef.current) {
+      screenRightRef.current.emissiveIntensity = THREE.MathUtils.damp(
+        screenRightRef.current.emissiveIntensity,
+        targetPulse,
+        8,
+        dt
+      );
+    }
+    if (stripRef.current) {
+      stripRef.current.emissiveIntensity = THREE.MathUtils.damp(
+        stripRef.current.emissiveIntensity,
+        targetStrip,
+        8,
+        dt
+      );
+    }
   });
 
   const deskWidth = isMaster ? 1.85 : 1.45;
@@ -207,4 +230,4 @@ export function Workstation({
       )}
     </group>
   );
-}
+});

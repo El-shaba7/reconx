@@ -1,6 +1,6 @@
 import { Html } from '@react-three/drei';
 import { useFrame } from '@react-three/fiber';
-import { useRef } from 'react';
+import { memo, useRef } from 'react';
 import * as THREE from 'three';
 
 export const CHARGER_PYLON_POS: [number, number, number] = [5.35, 0.04, -0.3];
@@ -11,14 +11,15 @@ interface ChargingStationProps {
   hideLabels?: boolean;
 }
 
-export function ChargingStation({
+export const ChargingStation = memo(function ChargingStation({
   chargingActive,
   hideLabels = false,
 }: ChargingStationProps) {
   const barRefs = useRef<(THREE.MeshStandardMaterial | null)[]>([]);
   const padRingRef = useRef<THREE.MeshBasicMaterial>(null);
 
-  useFrame((state) => {
+  useFrame((state, delta) => {
+    const dt = Math.min(delta, 0.05);
     const t = state.clock.elapsedTime;
     const activeColor = chargingActive ? '#10b981' : '#38bdf8';
 
@@ -26,19 +27,21 @@ export function ChargingStation({
       if (!mat) return;
       mat.color.set(activeColor);
       mat.emissive.set(activeColor);
-      if (chargingActive) {
-        const wave = 0.5 + 0.5 * Math.sin(t * 5.0 - idx * 0.9);
-        mat.emissiveIntensity = 0.65 + wave * 1.1;
-      } else {
-        mat.emissiveIntensity = 0.55;
-      }
+      const targetIntensity = chargingActive
+        ? 0.65 + (0.5 + 0.5 * Math.sin(t * 5.0 - idx * 0.9)) * 1.1
+        : 0.55;
+      mat.emissiveIntensity = THREE.MathUtils.damp(mat.emissiveIntensity, targetIntensity, 8, dt);
     });
 
     if (padRingRef.current) {
       padRingRef.current.color.set(activeColor);
-      padRingRef.current.opacity = chargingActive
-        ? 0.78 + Math.sin(t * 4.5) * 0.2
-        : 0.52;
+      const targetOpacity = chargingActive ? 0.78 + Math.sin(t * 4.5) * 0.2 : 0.52;
+      padRingRef.current.opacity = THREE.MathUtils.damp(
+        padRingRef.current.opacity,
+        targetOpacity,
+        8,
+        dt
+      );
     }
   });
 
@@ -107,4 +110,4 @@ export function ChargingStation({
       </group>
     </group>
   );
-}
+});
